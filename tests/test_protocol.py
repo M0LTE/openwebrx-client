@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+import json
+import struct
+from datetime import datetime, timezone
+
+import pytest
+
+from openwebrx_client.errors import ServerBusy
+from openwebrx_client.events import (
+    AudioBlock,
+    ConfigChanged,
+    ProfilesChanged,
+    SMeterReading,
+)
+from openwebrx_client.protocol import Profile, Protocol
+
+
+def _config(protocol, **values):
+    return protocol.handle_text(json.dumps({"type": "config", "value": values}))
+
+
+def test_handshake_is_parsed():
+    protocol = Protocol()
+    assert protocol.handle_text("CLIENT DE SERVER server=openwebrx version=v1.2.132") == []
+    assert protocol.server_name == "openwebrx"
+    assert protocol.server_version == "v1.2.132"
+
+
+def test_config_and_profiles_are_merged():
+    protocol = Protocol()
+    events = _config(
+        protocol,
+        center_freq=51000000,
+        samp_rate=2000000,
+        fft_size=16384,
+        fft_compression="adpcm",
+        audio_compression="adpcm",
+        sdr_id="sdr-1",
+        profile_id="profile-1",
+    )
+    assert isinstance(events[0], ConfigChanged)
+
+    events = protocol.handle_text(
+        json.dumps(
+            {
+                "type": "profiles",
+                "value": [{"id": "sdr-1|profile-1", "name": "6m (51MHz centre)"}],
+            }
+        )
+    )
+    assert isinstance(events[0], ProfilesChanged)
+    profile = protocol.profiles[0]
+    assert profile.name == "6m (51MHz centre)"
+    assert profile.center_frequency == 51000000
+    assert profile.sample_rate == 2000000
+    assert profile.covers(50660000)
+    assert not profile.covers(145000000)
+
+
+def test_status_attaches_frequency_and_rate():
+    protocol = Protocol()
+    protocol.handle_text(
+        json.dumps({"type": "profiles", "value": [{"id": "a|b", "name": "6m (51MHz centre)"}]})
+    )
+    protocol.apply_status(
+        {
+            "sdrs": [
+                {
+                    "name": "6m",
+                    "profiles": [
+                        {"name": "(51MHz centre)", "center_freq": 51000000, "sample_rate": 2000000}
+                    ],
+                }
+            ]
+        }
+    )
+    profile = protocol.profiles[0]
+    assert profile.center_frequency == 51000000
+    assert profile.sample_rate == 2000000
+    assert profile.start_frequency == 50000000
+    assert profile.end_frequency == 52000000
+
+
+def test_profile_for_frequency_prefers_current_profile():
+    protocol = Protocol()
+    protocol.profiles = [
+        Profile("a|b", "wide", "a", "b", center_frequency=100000000, sample_rate=2000000),
+        Profile("a|c", "narrow", "a", "c", center_frequency=100000000, sample_rate=200000),
+    ]
+    protocol.profile = protocol.profiles[1]
+    assert protocol.profile_for_frequency(100010000).id == "a|c"
+    assert protocol.profile_for_frequency(100500000).id == "a|b"
+
+
+def test_resolve_profile_by_id_name_and_substring():
+    protocol = Protocol()
+    protocol.profiles = [
+        Profile("s|p", "6m (51MHz centre)", "s", "p"),
+        Profile("s|q", "2m (145MHz centre)", "s", "q"),
+    ]
+    assert protocol.resolve_profile("s|q").name.startswith("2m")
+    assert protocol.resolve_profile("6m (51MHz centre)").id == "s|p"
+    assert protocol.resolve_profile("145MHz").id == "s|q"
+
+
+def test_smeter_is_converted_to_db():
+    protocol = Protocol()
+    event = protocol.handle_text(json.dumps({"type": "smeter", "value": 0.0001}))[0]
+    assert isinstance(event, SMeterReading)
+    assert event.db == pytest.approx(-40.0)
+    zero = protocol.handle_text(json.dumps({"type": "smeter", "value": 0}))[0]
+    assert zero.db == float("-inf")
+
+
+def test_backoff_raises_server_busy():
+    protocol = Protocol()
+    with pytest.raises(ServerBusy) as caught:
+        protocol.handle_text(json.dumps({"type": "backoff", "reason": "Too many clients"}))
+    assert caught.value.reason == "Too many clients"
+
+
+def test_uncompressed_audio_is_passed_through():
+    protocol = Protocol(output_rate=12000)
+    protocol.audio_compression = "none"
+    payload = struct.pack("<6h", 1, -2, 3, -4, 5, -6)
+    events = protocol.handle_binary(b"\x02" + payload)
+    assert len(events) == 1
+    block = events[0]
+    assert isinstance(block, AudioBlock)
+    assert block.pcm == payload
+    assert block.samples == 6
+    assert block.sample_rate == 12000
+    assert block.channels == 1
+
+
+def test_audio_timestamps_advance_by_sample_count():
+    now = [1000.0]
+    protocol = Protocol(output_rate=12000, clock=lambda: now[0])
+    protocol.audio_compression = "none"
+    first = protocol.handle_binary(b"\x02" + b"\x00\x00" * 1200)[0]
+    assert first.timestamp == datetime.fromtimestamp(999.9, tz=timezone.utc)
+    now[0] = 1000.1
+    second = protocol.handle_binary(b"\x02" + b"\x00\x00" * 1200)[0]
+    assert (second.timestamp - first.timestamp).total_seconds() == pytest.approx(0.1)
+    assert protocol.last_audio_end_epoch == pytest.approx(1000.1)
+
+
+def test_unknown_binary_frames_are_ignored():
+    protocol = Protocol()
+    assert protocol.handle_binary(b"") == []
+    assert protocol.handle_binary(b"\x03payload") == []
+    assert protocol.handle_binary(b"\x09payload") == []
+
+
+def test_client_messages():
+    protocol = Protocol(output_rate=8000, hd_output_rate=48000)
+    assert protocol.handshake_message("openwebrx-client") == (
+        "SERVER DE CLIENT client=openwebrx-client type=receiver"
+    )
+    assert protocol.connection_properties_message() == {
+        "type": "connectionproperties",
+        "params": {"output_rate": 8000, "hd_output_rate": 48000},
+    }
+    assert Protocol.select_profile_message("a|b") == {
+        "type": "selectprofile",
+        "params": {"profile": "a|b"},
+    }
+    protocol.set_modulation("usb")
+    protocol.set_squelch("off")
+    protocol.offset_frequency = 1234
+    message = protocol.demod_message()
+    assert message["type"] == "dspcontrol"
+    params = message["params"]
+    assert params["mod"] == "usb"
+    assert params["low_cut"] == 150
+    assert params["high_cut"] == 2750
+    assert params["offset_freq"] == 1234
+    assert params["squelch_level"] == -150
+    assert Protocol.start_message() == {"type": "dspcontrol", "action": "start"}
+
+
+def test_modes_from_server_override_default_bandpass():
+    protocol = Protocol()
+    protocol.handle_text(
+        json.dumps(
+            {
+                "type": "modes",
+                "value": [
+                    {
+                        "modulation": "nfm",
+                        "name": "FM",
+                        "bandpass": {"low_cut": -5000, "high_cut": 5000},
+                    }
+                ],
+            }
+        )
+    )
+    protocol.set_modulation("nfm")
+    assert protocol.low_cut == -5000
+    assert protocol.high_cut == 5000
+
+
+def test_explicit_filter_is_not_overridden_by_mode_change():
+    protocol = Protocol()
+    protocol.set_filter(-1000, 2000)
+    protocol.set_modulation("am")
+    assert protocol.low_cut == -1000
+    assert protocol.high_cut == 2000

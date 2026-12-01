@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Command line recorder for OpenWebRX and OpenWebRX+ receivers."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import re
+import sys
+
+from . import __version__
+from .client import Client
+from .errors import OpenWebRXError, ServerBusy
+from .events import AudioBlock, Notice, Reconnected, Reconnecting, SMeterReading, WaterfallRow
+from .recording import Recorder
+
+
+def _parse_scaled(text: str) -> float:
+    value = text.strip().lower()
+    multiplier = 1.0
+    for suffix, factor in (
+        ("ghz", 1e9),
+        ("mhz", 1e6),
+        ("khz", 1e3),
+        ("hz", 1.0),
+        ("g", 1e9),
+        ("m", 1e6),
+        ("k", 1e3),
+    ):
+        if value.endswith(suffix):
+            value = value[: -len(suffix)]
+            multiplier = factor
+            break
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid frequency: {}".format(text))
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError("invalid frequency: {}".format(text))
+    return number * multiplier
+
+
+def parse_frequency(text: str) -> int:
+    value = _parse_scaled(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("invalid frequency: {}".format(text))
+    return int(round(value))
+
+
+def parse_squelch(text: str):
+    value = text.strip().lower()
+    if value in ("off", "none", "open"):
+        return "off"
+    try:
+        return int(round(float(value)))
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid squelch level: {}".format(text))
+
+
+def parse_filter(text: str):
+    match = re.match(r"^\s*(-?[0-9.]+[kKmMgG]?)\s*:\s*(-?[0-9.]+[kKmMgG]?)\s*$", text)
+    if not match:
+        raise argparse.ArgumentTypeError("filter must look like LOW:HIGH, for example -4000:4000")
+    low = int(round(_parse_scaled(match.group(1))))
+    high = int(round(_parse_scaled(match.group(2))))
+    if low >= high:
+        raise argparse.ArgumentTypeError("filter low edge must be below the high edge")
+    return low, high
+
+
+def _mhz(hz) -> str:
+    if hz is None:
+        return "unknown"
+    return "{:.6f} MHz".format(hz / 1e6)
+
+
+def _rate(hz) -> str:
+    if hz is None:
+        return "unknown"
+    return "{:.6f} MHz".format(hz / 1e6)
+
+
+def _range(profile) -> str:
+    start = profile.start_frequency
+    end = profile.end_frequency
+    if start is None or end is None:
+        return "unknown"
+    return "{:.6f} - {:.6f} MHz".format(start / 1e6, end / 1e6)
+
+
+def _print_list(client: Client) -> None:
+    print("receiver {} server={} version={}".format(
+        client.url,
+        client.server_name or "unknown",
+        client.server_version or "unknown",
+    ))
+    for profile in client.profiles:
+        print(
+            "{}  centre {}  rate {}  range {}  id {}".format(
+                profile.name,
+                _mhz(profile.center_frequency),
+                _rate(profile.sample_rate),
+                _range(profile),
+                profile.id,
+            )
+        )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="openwebrx-rec",
+        description="Record audio from an OpenWebRX or OpenWebRX+ receiver.",
+    )
+    parser.add_argument("url", help="receiver URL, for example https://sdr.example.org/")
+    parser.add_argument("--list", action="store_true", help="list profiles and exit")
+    parser.add_argument("--freq", type=parse_frequency, help="frequency to tune, for example 50.660M")
+    parser.add_argument("--mod", default="nfm", help="modulation name, for example nfm, am, usb, lsb or cw")
+    parser.add_argument("--filter", type=parse_filter, help="audio filter edges in Hz, for example -4000:4000")
+    parser.add_argument("--squelch", type=parse_squelch, default="off", help="squelch in dB, or off")
+    parser.add_argument("--out", help="directory for recordings")
+    parser.add_argument("--profile", help="profile id or name; chosen from the frequency when omitted")
+    parser.add_argument("--split", type=float, default=600.0, help="file length in seconds, default 600")
+    parser.add_argument("--duration", type=float, help="stop after this many seconds")
+    parser.add_argument("--waterfall", action="store_true", help="write waterfall CSV next to each WAV file")
+    parser.add_argument(
+        "--waterfall-span",
+        type=parse_frequency,
+        default=10000,
+        help="waterfall CSV width around the tuned frequency, default 10000 Hz",
+    )
+    parser.add_argument(
+        "--rate",
+        type=int,
+        default=12000,
+        help="requested audio sample rate, default 12000",
+    )
+    parser.add_argument("--version", action="version", version="openwebrx-client {}".format(__version__))
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.list and args.freq is None:
+        parser.error("--freq is required unless --list is used")
+    if not args.list and not args.out:
+        parser.error("--out is required unless --list is used")
+    if args.split <= 0:
+        parser.error("--split must be positive")
+    if args.duration is not None and args.duration <= 0:
+        parser.error("--duration must be positive")
+    if args.rate <= 0:
+        parser.error("--rate must be positive")
+
+    client = Client(args.url, output_rate=args.rate)
+    try:
+        client.connect()
+    except ServerBusy as exc:
+        print("stopped: server is busy: {}".format(exc.reason))
+        return 2
+    except OpenWebRXError as exc:
+        print("error: {}".format(exc))
+        return 1
+
+    try:
+        if args.list:
+            _print_list(client)
+            return 0
+
+        frequency = args.freq
+        profile = None
+        if args.profile:
+            try:
+                profile = client.select_profile(args.profile)
+            except (OpenWebRXError, ValueError) as exc:
+                print("error: {}".format(exc))
+                return 1
+            if not profile.covers(frequency):
+                print(
+                    "error: {} does not cover {}".format(profile.name, _mhz(frequency))
+                )
+                return 1
+        else:
+            target = client.profile_for_frequency(frequency)
+            if target is None:
+                print("error: no profile covers {}".format(_mhz(frequency)))
+                return 1
+            if client.profile is None or client.profile.id != target.id:
+                try:
+                    profile = client.select_profile(target)
+                except OpenWebRXError as exc:
+                    print("error: {}".format(exc))
+                    return 1
+            else:
+                profile = client.profile
+
+        print(
+            "profile {}  centre {}  rate {}".format(
+                profile.name,
+                _mhz(profile.center_frequency),
+                _rate(profile.sample_rate),
+            )
+        )
+
+        client.set_modulation(args.mod)
+        if args.filter is not None:
+            client.set_filter(args.filter[0], args.filter[1])
+        client.set_squelch(args.squelch)
+        client.set_frequency(frequency)
+
+        low_cut, high_cut = client.filter
+        print(
+            "tuned {}  {}  filter {}..{} Hz  squelch {}".format(
+                _mhz(frequency),
+                client.modulation,
+                low_cut,
+                high_cut,
+                "off" if client.squelch == -150 else "{} dB".format(client.squelch),
+            )
+        )
+
+        recorder = Recorder(
+            args.out,
+            frequency=frequency,
+            modulation=client.modulation,
+            low_cut=low_cut,
+            high_cut=high_cut,
+            squelch=client.squelch,
+            waterfall=args.waterfall,
+            waterfall_span_hz=args.waterfall_span,
+            split_seconds=args.split,
+        )
+
+        recorded = 0.0
+        try:
+            for event in client.events():
+                if isinstance(event, AudioBlock):
+                    recorded += event.duration
+                    for line in recorder.add_audio(event):
+                        print(line)
+                    if args.duration is not None and recorded >= args.duration:
+                        break
+                elif isinstance(event, WaterfallRow):
+                    recorder.add_waterfall(event)
+                elif isinstance(event, SMeterReading):
+                    recorder.add_smeter(event)
+                elif isinstance(event, Reconnecting):
+                    for line in recorder.break_stream():
+                        print(line)
+                    print("reconnecting in {:.0f} s: {}".format(event.delay, event.reason))
+                elif isinstance(event, Reconnected):
+                    recorder.note_gap(event.gap_seconds)
+                    print("reconnected after a gap of {:.3f} s".format(event.gap_seconds))
+                elif isinstance(event, Notice):
+                    print("server {}: {}".format(event.kind, event.message))
+        except ServerBusy as exc:
+            print("stopped: server is busy: {}".format(exc.reason))
+            return 2
+        except OpenWebRXError as exc:
+            print("error: {}".format(exc))
+            return 1
+        except KeyboardInterrupt:
+            print("interrupted")
+        finally:
+            for line in recorder.close():
+                print(line)
+        return 0
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

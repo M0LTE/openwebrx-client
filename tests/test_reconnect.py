@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+import json
+import struct
+import threading
+import time
+
+import pytest
+from websockets.sync.server import serve
+
+import openwebrx_client.client as client_module
+from openwebrx_client import AudioBlock, Client, Reconnected, Reconnecting, ServerBusy
+
+
+def _config(profile="p"):
+    return json.dumps(
+        {
+            "type": "config",
+            "value": {
+                "sdr_id": "s",
+                "profile_id": profile,
+                "center_freq": 100000000,
+                "samp_rate": 2000000,
+                "fft_size": 4,
+                "fft_compression": "none",
+                "audio_compression": "none",
+            },
+        }
+    )
+
+
+def _profiles():
+    return json.dumps(
+        {"type": "profiles", "value": [{"id": "s|p", "name": "test profile"}]}
+    )
+
+
+def _audio_frame():
+    return b"\x02" + struct.pack("<1200h", *([0] * 1200))
+
+
+class FakeReceiver:
+    def __init__(self, busy=False):
+        self.busy = busy
+        self.connections = 0
+        self.started = threading.Event()
+        self.server = serve(self._handler, "127.0.0.1", 0)
+        self.port = self.server.socket.getsockname()[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.server.shutdown()
+        self.thread.join(timeout=2)
+
+    def _handler(self, connection):
+        self.connections += 1
+        try:
+            handshake = connection.recv(timeout=5)
+            if not isinstance(handshake, str) or not handshake.startswith("SERVER DE CLIENT"):
+                return
+            if self.busy:
+                connection.send(json.dumps({"type": "backoff", "reason": "Too many clients"}))
+                connection.close()
+                return
+            connection.send("CLIENT DE SERVER server=openwebrx version=test")
+            connection.send(_config())
+            connection.send(_profiles())
+            for message in connection:
+                if not isinstance(message, str):
+                    continue
+                payload = json.loads(message)
+                if payload.get("type") == "dspcontrol" and payload.get("action") == "start":
+                    connection.send(_audio_frame())
+                    self.started.set()
+                    if self.connections == 1:
+                        time.sleep(0.1)
+                        connection.close()
+                        return
+                elif payload.get("type") == "selectprofile":
+                    connection.send(_config())
+        except Exception:
+            pass
+
+
+def test_server_busy_is_reported(tmp_path, monkeypatch):
+    with FakeReceiver(busy=True) as receiver:
+        client = Client("http://127.0.0.1:{}/".format(receiver.port))
+        with pytest.raises(ServerBusy):
+            client.connect()
+        client.close()
+
+
+def test_reconnect_resumes_with_backoff(tmp_path, monkeypatch):
+    monkeypatch.setattr(client_module, "BACKOFF_START", 0.1)
+    monkeypatch.setattr(client_module, "BACKOFF_MAX", 0.2)
+    monkeypatch.setattr(client_module, "BACKOFF_STABLE_SECONDS", 0.0)
+
+    with FakeReceiver() as receiver:
+        client = Client("http://127.0.0.1:{}/".format(receiver.port))
+        client.connect()
+        client.set_squelch("off")
+        client.set_frequency(100000000)
+
+        audio = 0
+        reconnecting = None
+        reconnected = None
+        for event in client.events():
+            if isinstance(event, AudioBlock):
+                audio += 1
+            elif isinstance(event, Reconnecting):
+                reconnecting = event
+            elif isinstance(event, Reconnected):
+                reconnected = event
+            if audio >= 2:
+                break
+        client.close()
+
+    assert receiver.connections == 2
+    assert audio == 2
+    assert reconnecting is not None
+    assert reconnecting.delay == pytest.approx(0.1)
+    assert reconnected is not None
