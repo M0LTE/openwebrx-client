@@ -83,6 +83,10 @@ A profile is selected automatically when `set_frequency` needs one, as long as t
 
 The client reconnects after a dropped connection with a delay that starts at ten seconds and doubles to a maximum of five minutes. A `backoff` message from the server is different: the server is refusing clients, so the client stops and raises `ServerBusy` rather than knocking again.
 
+## Audio modes
+
+On OpenWebRX+ the `iq` mode is the only undemodulated output. It delivers 48 kHz complex baseband as two channels after the channel selector and an AGC; it is not raw SDR-rate IQ. `openwebrx-rec --mod iq` writes it as a stereo WAV. No mode gives flat FM audio: NFM always uses its fixed de-emphasis and band-limit FIR, and WFM and BCFM always use the configured de-emphasis (50 microseconds by default). A listener cannot turn either off. AM, SAM and SSB have AGC that a listener also cannot turn off; the AGC profiles and the WFM time constant are server settings.
+
 ## Being a polite client
 
 These are other people's receivers.

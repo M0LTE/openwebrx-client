@@ -203,6 +203,80 @@ for (let i = 0; i < i16.length; i++) level[i] = i16[i + 10] / 100
 
 The FFT frames are sent as separate websocket messages. Rows arrive at the receiver's `fft_fps` rate; the test receiver sent about twenty per second.
 
+## Audio processing on the server
+
+The line references below are pinned to these revisions:
+
+| Label | Source | Revision |
+| ----- | ------ | -------- |
+| `OWRX+` | `luarvique/openwebrx` tag `1.2.132` | `e831e01` |
+| `csdr+` | `luarvique/csdr` | `2684a5c` |
+| `pycsdr+` | `luarvique/pycsdr` | `8a0b78c` |
+| `OWRX` | `jketterl/openwebrx` `develop` | `640c5b0` |
+| `csdr` | `jketterl/csdr` `0.19.0-dev` | `1f15b8c` |
+| `pycsdr` | `jketterl/pycsdr` `0.19.0-dev` | `041986e` |
+
+OpenWebRX+ 1.2.132 imports API that only exists in the luarvique forks, for example `NoiseFilter` in `csdr/chain/clientaudio.py:2`, so its DSP is the `csdr+` and `pycsdr+` pair. Stock OpenWebRX uses the jketterl `csdr` and `pycsdr` pair. The NFM filter coefficients and the signal flow are the same in both trees; the AGC implementation and the available AGC profiles differ, as noted below. The receiver in the live check reported v1.2.132.
+
+### The NFM chain in order
+
+The chain is constructed in `OWRX+ csdr/chain/analog.py:25-37` and inserted between the channel selector and the client audio chain in `OWRX+ owrx/dsp.py:39-70`. `_getDemodulator` builds it with the client's `output_rate` and the server's `nfm_agc_profile` (`OWRX+ owrx/dsp.py:605-607`). For NFM the selector output rate and the client audio input rate are both `output_rate` (`OWRX+ owrx/dsp.py:161-177`), so the demodulator, the FIR and the audio all run at that rate. The default is 12000 samples per second.
+
+1. **Channel selector.** The selector is `OWRX+ csdr/chain/selector.py:90-113`. It applies a complex frequency shift (`.../selector.py:132-140`), decimates from the SDR sample rate to the output rate (`.../selector.py:10-40`), applies a complex FFT bandpass (`.../selector.py:115-117, 149-166`), and then an optional complex-power squelch (`.../selector.py:107-111, 145-147`). The bandpass cutoffs are the client's `low_cut` and `high_cut` divided by the output rate (`.../selector.py:159-166`); NFM defaults to -4000 and +4000 Hz (`OWRX+ owrx/modes.py:138`), with a 320 Hz transition at the output rate. This is the channel filter, not an audio filter. The squelch gates the complex signal before demodulation and is not part of the audio response.
+
+2. **FM demodulation.** `FmDemod` is `csdr+ src/lib/fmdemod.cpp:39-49`. It takes the argument of each complex sample, differences it against the previous phase, wraps the difference into -pi to +pi, and divides by pi. The output is a floating-point discriminator signal where full scale is one pi of phase change per sample. It has no filter and no AGC.
+
+3. **Hard limiter.** `Limit(Format.FLOAT)` is the second worker (`OWRX+ csdr/chain/analog.py:33`). The pycsdr wrapper defaults the amplitude limit to 1.0 (`pycsdr+ src/limit.cpp:7-14`), and the C++ limiter clamps to plus or minus that limit (`csdr+ src/lib/limit.cpp:35-38`). This is a clipper after the discriminator, not an audio AGC: it has no attack, decay or target, and it cannot be adjusted by a client.
+
+4. **NFM de-emphasis and band limiting.** `NfmDeemphasis(sampleRate)` is the third worker (`OWRX+ csdr/chain/analog.py:34`). It is not an RC de-emphasis and has no time constant. It is a 79-tap FIR at 12000 samples per second (`csdr+ src/lib/deemphasis.cpp:55-83`, with the 12000 case at lines 64-65), using the coefficients in `csdr+ src/lib/predefined.h:77-79`. The design comment at `csdr+ src/lib/predefined.h:41-54` gives the target envelope: zero at DC, transition through 200 to 400 Hz, 0 dB from 400 to 3700 Hz, 0.1 (minus 20 dB) at 3700 Hz, and zero at Nyquist; the coefficients are normalized to 0 dB at 500 Hz. The FIR therefore contains both the low-frequency cutoff near 300 Hz and the high-frequency cutoff near 3.7 kHz. For rates without a dedicated table, `csdr+` chooses the nearest table (`csdr+ src/lib/deemphasis.cpp:72-81`); stock `csdr` throws `invalid sample rate` instead (`csdr src/lib/deemphasis.cpp:70-71`). WFM and BCFM use a different, one-pole de-emphasis with a time constant, described below.
+
+5. **AGC.** The AGC is the fourth worker (`OWRX+ csdr/chain/analog.py:28-36`). It is an `Agc(Format.FLOAT)` with `setProfile(AgcProfile.SLOW)` from `nfm_agc_profile` (default `Slow`, `OWRX+ owrx/config/defaults.py:455-457`) and `setMaxGain(3)` (`OWRX+ csdr/chain/analog.py:30`). In `csdr+` the Slow profile is attack 0.005, decay 0.0001 and hang 600 samples (`pycsdr+ pycsdr/types.py:13-24`); the module defaults are reference 0.8, initial gain 1.0, maximum gain 65535 (overridden to 3 for NFM) and 100 samples of look-ahead (`csdr+ include/agc.hpp:60-71`). The loop computes the gain error from the look-ahead envelope (`csdr+ src/lib/agc.cpp:62-121`), multiplies the gain by `1 - attack` on a level increase, by `1 + decay` after the hang expires on a level decrease, clamps the gain, and clips the scaled sample to plus or minus 1.0 (`csdr+ src/lib/agc.cpp:153-164`). At 12000 samples per second the 1/e times are about 200 samples (16.7 ms) for attack and 10000 samples (0.83 s) for decay; the hang is 600 samples (50 ms) and the look-ahead is 100 samples (8.3 ms). The target is a peak amplitude of 0.8, about -1.9 dBFS. The AGC cannot be turned off by a client. The AGC profile names are server settings; `nfm_agc_profile` is in the read-only configuration layer (`OWRX+ owrx/dsp.py:475-495`) and is not among the client-writable properties (`OWRX+ owrx/dsp.py:455-470`). The available profiles are Slow, Laggy, Mid and Fast (`pycsdr+ pycsdr/types.py:13-17`); none is off. Stock OpenWebRX uses a fixed Slow profile with attack 0.01, decay 0.0001 and hang 600 (`pycsdr pycsdr/types.py:13-15`), and its AGC is the older alpha-beta implementation without look-ahead (`csdr src/lib/agc.cpp:33-98`).
+
+6. **Client audio conversion, optional noise reduction and compression.** `ClientAudioChain` is `OWRX+ csdr/chain/clientaudio.py:50-70`. With `inputRate == clientRate` it adds no audio resampler; for NFM it adds only a float-to-short conversion (`.../clientaudio.py:41-42`). If the client enables `nr_enabled`, the converter adds a `NoiseFilter` before that conversion (`.../clientaudio.py:28-34`); the default is off (`OWRX+ owrx/dsp.py:504-505`). When `audio_compression` is `adpcm`, the chain appends `AdpcmEncoder(Format.SHORT, sync=True)` (`.../clientaudio.py:61-70`). The server sends the result as binary type 0x02 (`OWRX+ owrx/connection.py:492-493`). No audio resampling happens for NFM at the default 12000 rate: the 2 MHz to 12 kHz conversion is the complex selector decimator before the FM demodulator. If a client asks for a different `output_rate`, the selector and the whole NFM chain change to that rate; there is still no separate audio resampler. The ADPCM framing is described in the ADPCM audio section above.
+
+The WFM and BCFM paths are different: WFM is `FmDemod` -> hard `Limit` -> `FractionalDecimator` from the fixed 192 kHz IF to 48 kHz -> one-pole `WfmDeemphasis` (`OWRX+ csdr/chain/analog.py:91-122`), and BCFM is `BCFmDemod` -> hard `Limit` -> `StereoFractionalDecimator` with the same tau (`.../analog.py:125-158`). Both have no AGC. WFM uses the configured `wfm_deemphasis_tau`, default 50 microseconds (`OWRX+ owrx/config/defaults.py:22`; `OWRX+ owrx/dsp.py:54`), not a client setting. The one-pole implementation computes `alpha = dt / tau + dt` in this revision (`csdr+ src/lib/deemphasis.cpp:39-51`), while its comment describes `dt / (tau + dt)`; the code as written is what runs. BCFM passes tau into the stereo decimator (`OWRX+ csdr/chain/analog.py:149-158`). Stock OpenWebRX has the same WFM blocks but a fixed 200 kHz IF decimator instead of 192 kHz, and no BCFM or IQ mode (`OWRX csdr/chain/analog.py:46-83`; `OWRX owrx/modes.py:120-137`).
+
+### Predicted NFM response and the REPORT measurement
+
+The FIR response can be evaluated directly from the 79 coefficients used by the 12000 Hz chain. The table below compares that filter, normalized to 1 kHz, with the band-noise measurement in `REPORT.md` on the `report` branch. The filter prediction does not include the selector bandpass, the AGC or ADPCM; the measured column includes all of them and the analysis.
+
+| Frequency | FIR prediction relative to 1 kHz | REPORT.md measurement |
+| --------- | -------------------------------- | --------------------- |
+| 200 Hz | -23.4 dB | -21.3 dB |
+| 300 Hz | -4.3 dB | -4.2 dB |
+| 500 Hz | +1.5 dB | +1.5 dB |
+| 1000 Hz | 0.0 dB | 0.0 dB |
+| 1500 Hz | -1.6 dB | -2.1 dB |
+| 2000 Hz | -3.4 dB | -4.3 dB |
+| 2500 Hz | -5.9 dB | -7.0 dB |
+| 3000 Hz | -9.2 dB | -10.7 dB |
+| 3500 Hz | -14.3 dB | -16.3 dB |
+| 4000 Hz | -45.3 dB | -27.2 dB |
+
+The filter predicts the measured passband shape from 300 to 3500 Hz within about 2 dB, with a small extra rolloff toward 3.5 kHz that is consistent with the selector filter and the measurement. The 4 kHz numbers do not agree: the FIR predicts -45.3 dB but the recording measures -27.2 dB. The measurement is 18 dB above the filter stopband, and the flat approximately -27 dB level continues to 4.5, 5 and 5.5 kHz. That plateau is a floor in the measurement chain, most likely ADPCM quantisation or aliasing, not the FIR response. The code's intended cut is the -20 dB point at 3700 Hz and the zero at Nyquist. The measured response therefore confirms the de-emphasis and band-limit shape, but the REPORT.md value at 4 kHz should not be read as the filter's stopband depth.
+
+### Flat audio and undemodulated IQ
+
+No mode offered to a web client gives flat, non-de-emphasised FM audio.
+
+`iq` is the closest thing to an undemodulated output. It is a normal analog mode in OpenWebRX+ (`OWRX+ owrx/modes.py:146`) and is sent to web clients with the other client modes (`OWRX+ owrx/connection.py:195-196`; the analog buttons are generated in `OWRX+ htdocs/lib/DemodulatorPanel.js:55-73`). `_getDemodulator` maps it to `IqStream` (`OWRX+ owrx/dsp.py:662-664`). `IqStream` has only a complex AGC, is `FixedAudioRateChain` and `HdStereo`, and fixes its rate at 48000 (`OWRX+ csdr/chain/analog.py:197-206`). The selector output is 48 kHz (`OWRX+ owrx/dsp.py:161-169`), the mode bandpass is 0 to 48000 Hz at that rate (`OWRX+ owrx/modes.py:146`), and the client audio chain converts complex float to complex short and applies stereo ADPCM when `audio_compression` is `adpcm` (`OWRX+ csdr/chain/clientaudio.py:14-26, 68-70`). It is sent as binary type 0x06 (`OWRX+ owrx/connection.py:498-499`), so the two channels are I and Q interleaved. A custom client can disable the selector bandpass by sending null `low_cut` and `high_cut` (`OWRX+ owrx/dsp.py:244-251`; `OWRX+ csdr/chain/selector.py:159-166`), but the selector's frequency shift and decimation to 48 kHz and the complex AGC remain. It is not the raw SDR sample stream at the SDR rate, and the standard web client has no IQ display; it receives the complex baseband as stereo audio.
+
+`empty` is not a useful audio or IQ path. `Empty` has no workers and its `setWriter` is a no-op (`OWRX+ csdr/chain/analog.py:172-180`). It is not in the mode list (`OWRX+ owrx/modes.py:136-146`; `EmptyMode` is defined at `.../modes.py:45` and is only used as the underlying mode of some digital service modes, for example `.../modes.py:220-238`). A custom client can send `mod: "empty"` because the validator accepts any lowercase name (`OWRX+ owrx/dsp.py:433-439`), but the chain produces no audio. It is not a raw path.
+
+WFM and BCFM are also not flat. WFM is 48 kHz mono, type 0x04, with a 150 kHz channel (mode bandpass -75000 to +75000, `OWRX+ owrx/modes.py:139`), FM demodulation, a hard limiter, decimation from 192 kHz and the 50 microsecond one-pole de-emphasis; it has no AGC. BCFM is 48 kHz stereo, type 0x06, with no channel bandpass (`.../modes.py:145`), broadcast FM stereo demodulation, a hard limiter and the stereo decimator with the same tau; it also has no AGC. `audio_compression` and `hd_output_rate` change coding and rate only, not the de-emphasis. HD audio is a rate/marker path, not a bypass: `HdAudio` selects the hd output rate (`OWRX+ owrx/dsp.py:56-58`) and the WFM/BCFM chains above (`OWRX+ csdr/chain/analog.py:91-102, 125-135`).
+
+Digital modes are not an independent audio path. A `DigitalMode` uses its underlying analog modulation (`OWRX+ owrx/modes.py:52-75`), so, for example, FT8 uses USB and the USB AGC and filter, while a service mode whose underlying mode is `empty` (CW Skimmer, ISM and similar, `.../modes.py:220-238, 278-405`) has no primary audio and feeds the secondary decoder from the selector output. There is no client-selectable digital mode that produces flat FM or raw IQ.
+
+The client-writable DSP properties are exactly the validator keys in `OWRX+ owrx/dsp.py:455-470`: `output_rate`, `hd_output_rate`, `squelch_level`, `secondary_mod`, `low_cut`, `high_cut`, `offset_freq`, `mod`, `secondary_offset_freq`, `dmr_filter`, `audio_service_id`, `nr_enabled`, `nr_threshold` and `rig_transmit`. None of them controls de-emphasis, AGC or audio compression. `audio_compression`, `fft_compression`, `wfm_deemphasis_tau` and the three AGC profile names are server configuration in the read-only layer (`OWRX+ owrx/dsp.py:475-495`); the AGC profile controls are admin settings (`OWRX+ owrx/controllers/settings/decoding.py:36-50`). `nr_enabled` and `nr_threshold` only insert the optional `NoiseFilter` before compression. Setting `low_cut` or `high_cut` to null disables the selector bandpass, but it does not remove the NFM FIR or the WFM/BCFM de-emphasis. There is no protocol setting for an AGC bypass, a de-emphasis bypass or raw SDR-rate IQ.
+
+### AM and SSB AGC
+
+AM is `AmDemod` -> `DcBlock` -> `Agc` (`OWRX+ csdr/chain/analog.py:12-22`). SAM is `Afc` -> `RealPart` -> `DcBlock` -> `Agc` (`.../analog.py:183-194`). Both use the `am_agc_profile`, default `Slow`, set an initial gain of 200 and leave the maximum gain at the library default of 65535 (`OWRX+ owrx/config/defaults.py:456`; `.../analog.py:13-16, 184-187`). The Slow profile is attack 0.005, decay 0.0001 and hang 600 samples (`pycsdr+ pycsdr/types.py:14`), with the same 0.8 reference, 100-sample look-ahead and plus or minus 1.0 output clamp as NFM.
+
+SSB (USB, LSB and CW) is `RealPart` -> `Agc` (`OWRX+ csdr/chain/analog.py:161-169`). It uses `ssb_agc_profile`, default `Fast`, with an initial gain of 1 and the same 65535 maximum (`OWRX+ owrx/config/defaults.py:455`; `.../analog.py:162-169`). The Fast profile is attack 0.01, decay 0.001 and hang 200 samples (`pycsdr+ pycsdr/types.py:17`). There is no de-emphasis in AM, SAM or SSB; their audio bandwidth is set by the selector bandpass (AM and SAM -4000 to +4000 Hz, USB 150 to 2750 Hz, LSB -2750 to -150 Hz and CW 700 to 900 Hz, `OWRX+ owrx/modes.py:140-143`). AGC cannot be turned off from the client for any of them; the profiles are server settings.
+
+Stock OpenWebRX uses the same AM and SSB blocks, and it has no SAM, BCFM or IQ mode (`OWRX owrx/modes.py:120-137`). Its AGC choices are fixed: AM and NFM use Slow (attack 0.01, decay 0.0001, hang 600) and SSB uses the csdr defaults (attack 0.1, decay 0.001, hang 200) because no profile is set (`OWRX csdr/chain/analog.py:11-22, 25-37, 110-116`; `pycsdr pycsdr/types.py:13-15`; `csdr include/agc.hpp:60-65`). It has no AGC profile configuration. The stock AGC is the older alpha-beta form without the look-ahead (`csdr src/lib/agc.cpp:33-98`).
+
 ## Receiver messages that change what the client should do
 
 - `backoff`: `{"type": "backoff", "reason": "Too many clients"}`. The server is refusing clients. Stop and tell the user; do not reconnect immediately.
