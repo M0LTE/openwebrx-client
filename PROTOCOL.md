@@ -217,8 +217,9 @@ of state after `SYNC`:
          int16le right_index | int16le right_predictor | 1001 byte pairs
 ```
 
-Each byte pair holds a left byte and a right byte, low nibble first. The
-browser decodes two bytes per counter step.
+Each byte pair holds a left byte and a right byte, low nibble first. There
+are 1001 byte pairs in a block, and the browser decodes two bytes per counter
+step.
 
 ADPCM blocks are typically around 2000 samples. The server chunks the stream
 into websocket messages of varying size, so do not rely on a fixed message

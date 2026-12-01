@@ -1,7 +1,8 @@
 # Test fixtures
 
-These are small captures from a live OpenWebRX+ receiver, kept so the
-decoders can be tested without a network connection.
+These are small captures from a live OpenWebRX+ receiver (version v1.2.132,
+captured on 2026-12-01), kept so the decoders can be tested without a network
+connection.
 
 - `audio_adpcm_frames.bin`: six consecutive websocket binary payloads of type
   2 (audio), each prefixed with its length as a 4-byte big-endian integer.
