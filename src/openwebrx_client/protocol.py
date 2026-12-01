@@ -248,6 +248,7 @@ class Protocol:
         previous_sdr = self.config.get("sdr_id")
         previous_profile = self.config.get("profile_id")
         previous_rate = self.config.get("samp_rate")
+        previous_center = self.config.get("center_freq")
         previous_compression = self.audio_compression
 
         for key, item in value.items():
@@ -297,6 +298,7 @@ class Protocol:
             previous_sdr != self.config.get("sdr_id")
             or previous_profile != self.config.get("profile_id")
             or previous_rate != self.config.get("samp_rate")
+            or previous_center != self.config.get("center_freq")
             or previous_compression != self.audio_compression
         ):
             self.reset_audio_clock()
