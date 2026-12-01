@@ -117,6 +117,21 @@ def test_recorder_break_stream_records_gap(tmp_path):
     assert float(rows[2][11]) == pytest.approx(4.0)
 
 
+def test_recorder_starts_a_new_file_on_a_long_gap(tmp_path):
+    start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    recorder = _recorder(tmp_path)
+    recorder.add_audio(_block(start, samples=4000))
+    lines = recorder.add_audio(_block(start + timedelta(seconds=2.5), samples=4000))
+    assert any(line.startswith("closed ") for line in lines)
+    assert any(line.startswith("recording ") for line in lines)
+    recorder.close()
+
+    with (tmp_path / "index.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert len(rows) == 3
+    assert float(rows[2][11]) == pytest.approx(2.0)
+
+
 def test_recorder_waterfall_csv(tmp_path):
     start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
     recorder = _recorder(tmp_path, waterfall=True, waterfall_span_hz=10000)

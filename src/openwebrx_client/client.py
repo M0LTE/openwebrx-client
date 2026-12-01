@@ -170,6 +170,8 @@ class Client:
                 raise ConnectionFailed("timed out waiting for the receiver's configuration")
             try:
                 self._receive_one(min(remaining, 1.0))
+            except TimeoutError:
+                continue
             except (ConnectionClosed, OSError) as exc:
                 raise ConnectionFailed("connection closed during handshake: {}".format(exc)) from exc
 
@@ -273,6 +275,8 @@ class Client:
                 raise ProtocolError("timed out selecting profile {}".format(target.name))
             try:
                 self._receive_one(min(remaining, 1.0))
+            except TimeoutError:
+                continue
             except (ConnectionClosed, OSError) as exc:
                 raise ConnectionFailed("connection closed while selecting profile") from exc
 

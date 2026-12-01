@@ -17,6 +17,7 @@ from .events import AudioBlock, SMeterReading, WaterfallRow
 
 UTC_ACCURACY_MS = 250
 WATERFALL_SPAN_HZ = 10000
+GAP_SPLIT_SECONDS = 1.0
 
 
 def _utc_text(moment: datetime, milliseconds: bool = True) -> str:
@@ -140,6 +141,14 @@ class Recorder:
             lines.append("recording {}".format(self._current.path))
 
         current = self._current
+        if current.samples > 0 and current.last_end is not None:
+            gap = (block.timestamp - current.last_end).total_seconds()
+            if gap > GAP_SPLIT_SECONDS:
+                lines.extend(self._close_current())
+                self._current = self._open_recording(block, gap)
+                lines.append("recording {}".format(self._current.path))
+                current = self._current
+
         split_samples = int(self.split_seconds * current.rate)
         if current.samples > 0 and current.samples + block.samples > split_samples:
             lines.extend(self._close_current())
