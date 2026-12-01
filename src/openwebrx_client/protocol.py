@@ -29,6 +29,7 @@ from .events import (
 DEFAULT_OUTPUT_RATE = 12000
 DEFAULT_HD_OUTPUT_RATE = 48000
 DEFAULT_SQUELCH_OFF = -150
+AUDIO_GAP_SECONDS = 1.0
 
 # Used when the server has not sent its modes list yet.
 DEFAULT_BANDPASS = {
@@ -463,6 +464,12 @@ class Protocol:
             sample_count = usable // (2 * channels)
 
         key = (sample_rate, channels, hd)
+        if key == self._audio_key:
+            expected_end = self._audio_anchor + self._audio_samples / sample_rate
+            if now - expected_end > AUDIO_GAP_SECONDS:
+                # The stream stopped without a reconnect.  Start a new sample
+                # clock so the block gets an honest wall-clock timestamp.
+                self._audio_key = None
         if key != self._audio_key:
             self._audio_key = key
             self._audio_anchor = now - sample_count / sample_rate

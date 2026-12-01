@@ -145,6 +145,17 @@ def test_audio_timestamps_advance_by_sample_count():
     assert protocol.last_audio_end_epoch == pytest.approx(1000.1)
 
 
+def test_audio_clock_reanchors_after_a_gap():
+    now = [1000.0]
+    protocol = Protocol(output_rate=12000, clock=lambda: now[0])
+    protocol.audio_compression = "none"
+    protocol.handle_binary(b"\x02" + b"\x00\x00" * 1200)
+    now[0] = 1002.0
+    block = protocol.handle_binary(b"\x02" + b"\x00\x00" * 1200)[0]
+    assert block.timestamp == datetime.fromtimestamp(1001.9, tz=timezone.utc)
+    assert protocol.last_audio_end_epoch == pytest.approx(1002.0)
+
+
 def test_unknown_binary_frames_are_ignored():
     protocol = Protocol()
     assert protocol.handle_binary(b"") == []

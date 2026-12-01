@@ -33,6 +33,8 @@ def _safe_name(text: str) -> str:
 def _pcm_stats(pcm: bytes):
     samples = array("h")
     samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    if array("h", [1]).tobytes() != b"\x01\x00":
+        samples.byteswap()
     total = 0
     peak = 0
     for value in samples:

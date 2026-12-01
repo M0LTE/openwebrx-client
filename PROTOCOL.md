@@ -300,7 +300,7 @@ for (let i = 0; i < i16.length; i++) level[i] = i16[i + 10] / 100
 ```
 
 The FFT frames are sent as separate websocket messages. Rows arrive at the
-receiver's `fft_fps` rate, typically around ten per second.
+receiver's `fft_fps` rate; the test receiver sent about twenty per second.
 
 ## Receiver messages that change what the client should do
 
@@ -347,4 +347,6 @@ residuals.
 
 S-meter and waterfall timestamps are the arrival times, with a similar
 uncertainty. After a reconnection the audio clock starts again, and the
-recorder starts a new file.
+recorder starts a new file. If the audio stops for more than a second without
+a reconnection, the client treats it as a gap, starts a new sample clock and
+the recorder starts a new file.

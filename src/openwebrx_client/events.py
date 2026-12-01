@@ -108,6 +108,3 @@ class Reconnecting:
 class Reconnected:
     gap_seconds: float
     timestamp: datetime
-
-
-Event = object

@@ -56,7 +56,8 @@ The recorder writes:
 
 - `YYYYMMDDTHHMMSSZ_50.660MHz_nfm.wav`: signed 16-bit PCM at the received
   sample rate, split at the requested length. A new file is started after every
-  reconnection; audio is never joined across a gap.
+  reconnection, and after any gap longer than a second; audio is never joined
+  across a gap.
 - `index.csv`: one line per WAV file with the UTC time of the first sample,
   the estimated accuracy of that time, the exact sample count, rate, channels
   and the settings. `gap_before_s` is the silence before the file started.
