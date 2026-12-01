@@ -48,6 +48,16 @@ def test_adpcm_reset_starts_the_same_stream_again():
     assert list(first) == list(second)
 
 
+def test_stereo_adpcm_matches_browser_reference():
+    payload = (FIXTURES / "stereo_adpcm_frame.bin").read_bytes()
+    expected = (FIXTURES / "stereo_adpcm_expected.pcm").read_bytes()
+    protocol = Protocol()
+    block = protocol.handle_binary(b"\x06" + payload)[0]
+    assert block.channels == 2
+    assert block.sample_rate == 48000
+    assert block.pcm == expected
+
+
 def test_fft_adpcm_matches_browser_reference():
     payload = (FIXTURES / "fft_adpcm_frame.bin").read_bytes()
     expected = (FIXTURES / "fft_adpcm_expected.bin").read_bytes()

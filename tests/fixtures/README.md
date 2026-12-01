@@ -6,6 +6,8 @@ These are small captures from a live OpenWebRX+ receiver (version v1.2.132, capt
 - `audio_adpcm_expected.pcm`: the same stream decoded by the OpenWebRX+ browser JavaScript (`htdocs/lib/AudioEngine.js`) under Node. Signed 16-bit little-endian mono PCM.
 - `fft_adpcm_frame.bin`: one websocket binary payload of type 1 (FFT), without the type byte. 16384 bins, ADPCM compressed.
 - `fft_adpcm_expected.bin`: the same row decoded by the OpenWebRX+ browser JavaScript (`htdocs/openwebrx.js`) under Node. Float32 little-endian dB values after the ten padding samples were removed.
+- `stereo_adpcm_frame.bin`: a synthetic type 6 payload with the stereo sync header and 1001 byte pairs. It is not a live capture; it exercises the OpenWebRX+ stereo framing.
+- `stereo_adpcm_expected.pcm`: the synthetic frame decoded by the OpenWebRX+ stereo JavaScript under Node. Interleaved signed 16-bit little-endian PCM.
 
 The reference scripts used to produce the expected files are in `tools/js_reference/`. To regenerate the expected files:
 
@@ -16,4 +18,7 @@ node tools/js_reference/audio_adpcm.js \
 node tools/js_reference/fft_adpcm.js \
     tests/fixtures/fft_adpcm_frame.bin \
     tests/fixtures/fft_adpcm_expected.bin
+node tools/js_reference/stereo_adpcm.js \
+    tests/fixtures/stereo_adpcm_frame.bin \
+    tests/fixtures/stereo_adpcm_expected.pcm
 ```
