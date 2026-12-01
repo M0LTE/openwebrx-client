@@ -220,17 +220,21 @@ def main(argv=None) -> int:
             )
         )
 
-        recorder = Recorder(
-            args.out,
-            frequency=frequency,
-            modulation=client.modulation,
-            low_cut=low_cut,
-            high_cut=high_cut,
-            squelch=client.squelch,
-            waterfall=args.waterfall,
-            waterfall_span_hz=args.waterfall_span,
-            split_seconds=args.split,
-        )
+        try:
+            recorder = Recorder(
+                args.out,
+                frequency=frequency,
+                modulation=client.modulation,
+                low_cut=low_cut,
+                high_cut=high_cut,
+                squelch=client.squelch,
+                waterfall=args.waterfall,
+                waterfall_span_hz=args.waterfall_span,
+                split_seconds=args.split,
+            )
+        except OSError as exc:
+            print("error: cannot write to {}: {}".format(args.out, exc))
+            return 1
 
         recorded = 0.0
         try:
