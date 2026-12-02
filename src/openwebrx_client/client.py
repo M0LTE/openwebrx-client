@@ -434,6 +434,12 @@ class Client:
     def _reconnect(self) -> None:
         saved_profile_id = self._profile.id if self._profile is not None else None
         saved_frequency = self.frequency
+        saved_offset = self.protocol.offset_frequency
+        saved_modulation = self.protocol.modulation
+        saved_low_cut = self.protocol.low_cut
+        saved_high_cut = self.protocol.high_cut
+        saved_filter_explicit = self.protocol.filter_explicit
+        saved_squelch = self.protocol.squelch_level
 
         self.protocol = Protocol(self.output_rate, self.hd_output_rate)
         self._pending.clear()
@@ -456,8 +462,17 @@ class Client:
                 target = self.protocol.profiles[0]
             if target is not None:
                 self.select_profile(target)
+            self.protocol.set_modulation(saved_modulation)
+            if saved_filter_explicit:
+                self.protocol.set_filter(saved_low_cut, saved_high_cut)
+            else:
+                self.protocol.low_cut = saved_low_cut
+                self.protocol.high_cut = saved_high_cut
+            self.protocol.set_squelch(saved_squelch)
             if saved_frequency is not None:
                 self.set_frequency(saved_frequency)
+            else:
+                self.protocol.offset_frequency = saved_offset
             self._ensure_dsp_started()
         except Exception:
             self._close_socket()

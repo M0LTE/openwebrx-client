@@ -8,7 +8,7 @@ import pytest
 from websockets.sync.server import serve
 
 import openwebrx_client.client as client_module
-from openwebrx_client import AudioBlock, Client, Reconnected, Reconnecting, ServerBusy
+from openwebrx_client import AudioBlock, Client, IQBlock, Reconnected, Reconnecting, ServerBusy
 
 
 def _config(profile="p"):
@@ -38,10 +38,16 @@ def _audio_frame():
     return b"\x02" + struct.pack("<1200h", *([0] * 1200))
 
 
+def _iq_frame():
+    values = [1000, -1000] * 1200
+    return b"\x06" + struct.pack("<2400h", *values)
+
+
 class FakeReceiver:
     def __init__(self, busy=False):
         self.busy = busy
         self.connections = 0
+        self.modulations = []
         self.started = threading.Event()
         self.server = serve(self._handler, "127.0.0.1", 0)
         self.port = self.server.socket.getsockname()[1]
@@ -68,17 +74,22 @@ class FakeReceiver:
             connection.send("CLIENT DE SERVER server=openwebrx version=test")
             connection.send(_config())
             connection.send(_profiles())
+            params = {}
             for message in connection:
                 if not isinstance(message, str):
                     continue
                 payload = json.loads(message)
                 if payload.get("type") == "dspcontrol" and payload.get("action") == "start":
-                    connection.send(_audio_frame())
+                    modulation = params.get("mod", "nfm")
+                    self.modulations.append(modulation)
+                    connection.send(_iq_frame() if modulation == "iq" else _audio_frame())
                     self.started.set()
                     if self.connections == 1:
                         time.sleep(0.1)
                         connection.close()
                         return
+                elif payload.get("type") == "dspcontrol":
+                    params.update(payload.get("params", {}))
                 elif payload.get("type") == "selectprofile":
                     connection.send(_config())
         except Exception:
@@ -122,4 +133,34 @@ def test_reconnect_resumes_with_backoff(tmp_path, monkeypatch):
     assert audio == 2
     assert reconnecting is not None
     assert reconnecting.delay == pytest.approx(0.1)
+    assert reconnected is not None
+
+
+def test_reconnect_restores_iq_mode(monkeypatch):
+    monkeypatch.setattr(client_module, "BACKOFF_START", 0.1)
+    monkeypatch.setattr(client_module, "BACKOFF_MAX", 0.2)
+    monkeypatch.setattr(client_module, "BACKOFF_STABLE_SECONDS", 0.0)
+
+    with FakeReceiver() as receiver:
+        client = Client("http://127.0.0.1:{}/".format(receiver.port))
+        client.connect()
+        client.set_modulation("iq")
+        client.set_squelch("off")
+        client.set_frequency(100000000)
+
+        iq = 0
+        reconnected = None
+        deadline = time.time() + 5
+        for event in client.events():
+            if isinstance(event, IQBlock):
+                iq += 1
+            elif isinstance(event, Reconnected):
+                reconnected = event
+            if iq >= 2 or time.time() > deadline:
+                break
+        client.close()
+
+    assert receiver.connections == 2
+    assert receiver.modulations == ["iq", "iq"]
+    assert iq == 2
     assert reconnected is not None
