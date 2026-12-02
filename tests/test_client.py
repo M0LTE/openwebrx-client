@@ -9,7 +9,7 @@ import pytest
 
 from openwebrx_client.cli import parse_filter, parse_frequency, parse_squelch
 from openwebrx_client.client import status_url, websocket_url
-from openwebrx_client.events import AudioBlock, SMeterReading, WaterfallRow
+from openwebrx_client.events import AudioBlock, IQBlock, SMeterReading, WaterfallRow
 from openwebrx_client.recording import Recorder
 
 UTC = timezone.utc
@@ -99,6 +99,36 @@ def test_recorder_splits_and_indexes(tmp_path):
     assert rows[2][3] == "4800"
     assert rows[1][1].endswith("Z")
     assert rows[1][2] == "250"
+
+
+def test_recorder_writes_iq_as_a_two_channel_wav(tmp_path):
+    start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    pcm = struct.pack("<4h", 100, -200, 300, -400)
+    block = IQBlock(
+        pcm=pcm,
+        sample_rate=48000,
+        timestamp=start,
+        received_at=start,
+    )
+    recorder = _recorder(tmp_path, modulation="iq", label="fmflat")
+    recorder.add_audio(block)
+    recorder.close()
+
+    wavs = sorted(tmp_path.glob("*.wav"))
+    assert len(wavs) == 1
+    assert wavs[0].name.endswith("_50.660MHz_iq_fmflat.wav")
+    with wave.open(str(wavs[0]), "rb") as handle:
+        assert handle.getframerate() == 48000
+        assert handle.getnchannels() == 2
+        assert handle.getnframes() == 2
+        assert handle.readframes(2) == pcm
+
+    with (tmp_path / "index.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert rows[1][4] == "48000"
+    assert rows[1][5] == "2"
+    assert rows[1][7] == "iq"
+    assert rows[1][3] == "2"
 
 
 def test_recorder_break_stream_records_gap(tmp_path):

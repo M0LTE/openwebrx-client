@@ -2,6 +2,7 @@
 """A Python client for OpenWebRX and OpenWebRX+ receivers."""
 
 from .client import Client, websocket_url
+from .demod import FmFlatDemodulator, float_to_pcm16
 from .errors import (
     ConnectionFailed,
     OpenWebRXError,
@@ -12,6 +13,7 @@ from .errors import (
 from .events import (
     AudioBlock,
     ConfigChanged,
+    IQBlock,
     Notice,
     ProfilesChanged,
     Reconnected,
@@ -21,13 +23,15 @@ from .events import (
 )
 from .protocol import Profile
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AudioBlock",
     "Client",
     "ConfigChanged",
     "ConnectionFailed",
+    "FmFlatDemodulator",
+    "IQBlock",
     "Notice",
     "OpenWebRXError",
     "Profile",
@@ -39,5 +43,6 @@ __all__ = [
     "ServerBusy",
     "TuningError",
     "WaterfallRow",
+    "float_to_pcm16",
     "websocket_url",
 ]

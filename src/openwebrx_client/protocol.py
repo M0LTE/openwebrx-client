@@ -20,6 +20,7 @@ from .errors import ServerBusy
 from .events import (
     AudioBlock,
     ConfigChanged,
+    IQBlock,
     Notice,
     ProfilesChanged,
     SMeterReading,
@@ -40,6 +41,7 @@ DEFAULT_BANDPASS = {
     "lsb": (-2750, -150),
     "usb": (150, 2750),
     "cw": (700, 900),
+    "iq": (0, 48000),
 }
 
 
@@ -138,7 +140,7 @@ class Protocol:
         self._audio_decoder = ImaAdpcmDecoder()
         self._hd_decoder = ImaAdpcmDecoder()
         self._hd_stereo_decoder = ImaAdpcmDecoder()
-        self._audio_key: Optional[Tuple[int, int, bool]] = None
+        self._audio_key: Optional[tuple] = None
         self._audio_anchor = 0.0
         self._audio_samples = 0
         self.last_audio_end_epoch: Optional[float] = None
@@ -230,6 +232,8 @@ class Protocol:
         if frame_type == 0x04:
             return self._audio(payload, self.hd_output_rate, hd=True, channels=1, now=now)
         if frame_type == 0x06:
+            if self.modulation == "iq":
+                return self._iq(payload, now)
             return self._audio(payload, self.hd_output_rate, hd=True, channels=2, now=now)
         # 0x03 is the secondary FFT and is not used here.
         return []
@@ -465,7 +469,61 @@ class Protocol:
             pcm = payload[:usable]
             sample_count = usable // (2 * channels)
 
-        key = (sample_rate, channels, hd)
+        timestamp = self._block_timestamp(sample_rate, channels, hd, sample_count, now)
+        return [
+            AudioBlock(
+                pcm=pcm,
+                sample_rate=sample_rate,
+                channels=channels,
+                timestamp=_utc(timestamp),
+                received_at=_utc(now),
+                hd=hd,
+            )
+        ]
+
+    def _iq(self, payload: bytes, now: float) -> List[object]:
+        if not payload:
+            return []
+
+        if self.audio_compression == "adpcm":
+            left, right = self._hd_stereo_decoder.decode_stereo_with_sync(payload)
+            count = min(len(left), len(right))
+            if count == 0:
+                return []
+            interleaved = [0] * (count * 2)
+            interleaved[0::2] = left[:count]
+            interleaved[1::2] = right[:count]
+            pcm = _array_bytes(interleaved)
+            sample_count = count
+        else:
+            # Uncompressed IQ is interleaved signed 16-bit I and Q.
+            usable = len(payload) - (len(payload) % 4)
+            if usable <= 0:
+                return []
+            pcm = payload[:usable]
+            sample_count = usable // 4
+
+        rate = self.hd_output_rate
+        timestamp = self._block_timestamp(rate, 2, True, sample_count, now, iq=True)
+        return [
+            IQBlock(
+                pcm=pcm,
+                sample_rate=rate,
+                timestamp=_utc(timestamp),
+                received_at=_utc(now),
+            )
+        ]
+
+    def _block_timestamp(
+        self,
+        sample_rate: int,
+        channels: int,
+        hd: bool,
+        sample_count: int,
+        now: float,
+        iq: bool = False,
+    ) -> float:
+        key = (sample_rate, channels, hd, iq)
         if key == self._audio_key:
             expected_end = self._audio_anchor + self._audio_samples / sample_rate
             if now - expected_end > AUDIO_GAP_SECONDS:
@@ -479,17 +537,7 @@ class Protocol:
         timestamp = self._audio_anchor + self._audio_samples / sample_rate
         self._audio_samples += sample_count
         self.last_audio_end_epoch = timestamp + sample_count / sample_rate
-
-        return [
-            AudioBlock(
-                pcm=pcm,
-                sample_rate=sample_rate,
-                channels=channels,
-                timestamp=_utc(timestamp),
-                received_at=_utc(now),
-                hd=hd,
-            )
-        ]
+        return timestamp
 
     # ------------------------------------------------------------------
     # Outgoing messages

@@ -9,6 +9,7 @@ from openwebrx_client.errors import ServerBusy
 from openwebrx_client.events import (
     AudioBlock,
     ConfigChanged,
+    IQBlock,
     ProfilesChanged,
     SMeterReading,
 )
@@ -217,3 +218,60 @@ def test_explicit_filter_is_not_overridden_by_mode_change():
     protocol.set_modulation("am")
     assert protocol.low_cut == -1000
     assert protocol.high_cut == 2000
+
+
+def test_iq_mode_uses_the_full_band_default():
+    protocol = Protocol()
+    protocol.set_modulation("iq")
+    assert (protocol.low_cut, protocol.high_cut) == (0, 48000)
+
+    protocol = Protocol()
+    protocol.handle_text(
+        json.dumps(
+            {
+                "type": "modes",
+                "value": [
+                    {
+                        "modulation": "iq",
+                        "name": "IQ",
+                        "bandpass": {"low_cut": 0, "high_cut": 48000},
+                    }
+                ],
+            }
+        )
+    )
+    protocol.set_modulation("iq")
+    assert (protocol.low_cut, protocol.high_cut) == (0, 48000)
+
+
+def test_iq_mode_decodes_type_6_as_complex_samples():
+    protocol = Protocol(hd_output_rate=48000)
+    protocol.set_modulation("iq")
+    protocol.audio_compression = "none"
+    payload = struct.pack("<4h", 100, -200, 300, -400)
+    events = protocol.handle_binary(b"\x06" + payload)
+    assert len(events) == 1
+    block = events[0]
+    assert isinstance(block, IQBlock)
+    assert block.pcm == payload
+    assert block.channels == 2
+    assert block.samples == 2
+    assert block.sample_rate == 48000
+    assert block.duration == pytest.approx(2 / 48000)
+    assert block.values == (
+        complex(100 / 32767.0, -200 / 32767.0),
+        complex(300 / 32767.0, -400 / 32767.0),
+    )
+
+
+def test_iq_timestamps_advance_by_sample_count():
+    now = [1000.0]
+    protocol = Protocol(hd_output_rate=48000, clock=lambda: now[0])
+    protocol.set_modulation("iq")
+    protocol.audio_compression = "none"
+    first = protocol.handle_binary(b"\x06" + b"\x00\x00" * 2 * 4800)[0]
+    assert first.timestamp == datetime.fromtimestamp(999.9, tz=timezone.utc)
+    assert first.sample_rate == 48000
+    now[0] = 1000.1
+    second = protocol.handle_binary(b"\x06" + b"\x00\x00" * 2 * 4800)[0]
+    assert (second.timestamp - first.timestamp).total_seconds() == pytest.approx(0.1)

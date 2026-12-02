@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import sys
+from array import array
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Tuple
@@ -30,6 +32,46 @@ class AudioBlock:
     @property
     def duration(self) -> float:
         return self.samples / self.sample_rate
+
+
+@dataclass(frozen=True)
+class IQBlock:
+    """A block of complex baseband samples from the ``iq`` mode.
+
+    ``pcm`` is interleaved signed 16-bit little-endian I and Q, exactly as the
+    server sent it after ADPCM decoding.  ``values`` gives the same samples as
+    complex numbers, with 1.0 equal to the server's full scale.  The server's
+    complex AGC normalises the amplitude, so the phase is meaningful and the
+    level is not.  ``timestamp`` is the estimated UTC time of the first sample.
+    """
+
+    pcm: bytes
+    sample_rate: int
+    timestamp: datetime
+    received_at: datetime
+
+    @property
+    def channels(self) -> int:
+        return 2
+
+    @property
+    def samples(self) -> int:
+        return len(self.pcm) // 4
+
+    @property
+    def duration(self) -> float:
+        return self.samples / self.sample_rate
+
+    @property
+    def values(self) -> Tuple[complex, ...]:
+        pairs = array("h")
+        pairs.frombytes(self.pcm[: len(self.pcm) - (len(self.pcm) % 2)])
+        if sys.byteorder == "big":
+            pairs.byteswap()
+        return tuple(
+            complex(pairs[index] / 32767.0, pairs[index + 1] / 32767.0)
+            for index in range(0, len(pairs) - 1, 2)
+        )
 
 
 @dataclass(frozen=True)

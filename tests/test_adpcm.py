@@ -3,13 +3,18 @@ import struct
 from pathlib import Path
 
 from openwebrx_client.adpcm import ImaAdpcmDecoder
+from openwebrx_client.events import IQBlock
 from openwebrx_client.protocol import Protocol
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _frames():
-    data = (FIXTURES / "audio_adpcm_frames.bin").read_bytes()
+    return _length_prefixed("audio_adpcm_frames.bin")
+
+
+def _length_prefixed(name):
+    data = (FIXTURES / name).read_bytes()
     out = []
     offset = 0
     while offset < len(data):
@@ -56,6 +61,25 @@ def test_stereo_adpcm_matches_browser_reference():
     assert block.channels == 2
     assert block.sample_rate == 48000
     assert block.pcm == expected
+
+
+def test_iq_adpcm_matches_browser_reference_per_message():
+    expected = (FIXTURES / "iq_adpcm_expected.pcm").read_bytes()
+    protocol = Protocol(hd_output_rate=48000)
+    protocol.set_modulation("iq")
+    pcm = b""
+    for frame in _length_prefixed("iq_adpcm_frames.bin"):
+        events = protocol.handle_binary(b"\x06" + frame)
+        assert len(events) == 1
+        block = events[0]
+        assert isinstance(block, IQBlock)
+        assert block.sample_rate == 48000
+        assert block.channels == 2
+        assert block.samples == len(block.pcm) // 4
+        assert block.samples == len(block.values)
+        pcm += block.pcm
+    assert pcm == expected
+    assert len(pcm) == 35600
 
 
 def test_fft_adpcm_matches_browser_reference():

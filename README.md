@@ -2,7 +2,7 @@
 
 A small Python client and command line recorder for [OpenWebRX](https://github.com/jketterl/openwebrx) and [OpenWebRX+](https://github.com/luarvique/openwebrx) receivers.
 
-It speaks the receiver's websocket protocol directly. There is no browser, no audio device and no resampling: the audio you get is the PCM the server sent, at the rate the server generated it.
+It speaks the receiver's websocket protocol directly. There is no browser, no audio device and no resampling: the audio you get is the PCM the server sent, at the rate the server generated it. It can also record the receiver's complex IQ and demodulate it locally when a mode with de-emphasis is not what you want.
 
 ## Install
 
@@ -45,10 +45,28 @@ openwebrx-rec https://sdr.example.org/ --freq 7.074M --mod usb --filter 150:2750
 
 Filter edges can be negative, so put a leading minus attached to the option: `--filter=-4000:4000`.
 
+Record two minutes of OpenWebRX+ complex IQ; the WAV has I in the left channel and Q in the right:
+
+```
+openwebrx-rec https://sdr.example.org/ --freq 50.660M --mod iq \
+    --squelch off --duration 120 --out recordings
+```
+
+Record the same two minutes as flat FM audio, demodulated locally from that IQ with no de-emphasis, no audio filter and no AGC:
+
+```
+openwebrx-rec https://sdr.example.org/ --freq 50.660M --demod fm-flat \
+    --squelch off --duration 120 --out recordings
+```
+
+`--demod fm-flat` records the `iq` mode, so it sets the modulation itself and rejects `--mod` if it names something else. For measuring a transmitter's audio response, use `--demod fm-flat`: it is the discriminator output, and the receiver's own NFM, WFM and BCFM chains always apply a de-emphasis and band limit that a listener cannot turn off. Record `--mod iq` when you want to choose your own discriminator or analysis filter.
+
 The recorder writes:
 
 - `YYYYMMDDTHHMMSSZ_50.660MHz_nfm.wav`: signed 16-bit PCM at the received sample rate, split at the requested length. A new file is started after every reconnection, and after any gap longer than a second; audio is never joined across a gap.
-- `index.csv`: one line per WAV file with the UTC time of the first sample, the estimated accuracy of that time, the exact sample count, rate, channels and the settings. `gap_before_s` is the silence before the file started.
+- `YYYYMMDDTHHMMSSZ_50.660MHz_iq.wav`: with `--mod iq`, two-channel signed 16-bit PCM at 48 kHz, I and Q, in place of the audio file.
+- `YYYYMMDDTHHMMSSZ_50.660MHz_iq_fmflat.wav`: with `--demod fm-flat`, mono signed 16-bit flat FM audio at 48 kHz. Full scale is 24000 Hz of deviation, so a steady 1000 Hz deviation is about 1365 counts.
+- `index.csv`: one line per WAV file with the UTC time of the first sample, the estimated accuracy of that time, the exact sample count, rate, channels and the settings. `gap_before_s` is the silence before the file started. IQ and flat FM files use the same columns; their modulation column is `iq`.
 - `smeter.csv`: one S-meter reading per second, with the server's raw linear value and the same value in dB.
 - `*.waterfall.csv`: with `--waterfall`, rows around the tuned frequency. The first line describes the crop, then each row has the UTC time, frequency span, bin width and the dB values.
 
@@ -71,21 +89,46 @@ with Client("https://sdr.example.org/") as client:
 
 `events()` also yields `WaterfallRow`, `SMeterReading`, `Notice`, `Reconnecting` and `Reconnected`. Audio blocks carry `pcm` (signed 16-bit little-endian), `sample_rate`, `channels`, a UTC `timestamp` for the first sample and the `received_at` arrival time. Waterfall rows carry the dB levels and enough information to map every bin to a frequency.
 
+With `iq` selected, the complex blocks arrive as `IQBlock` instead. They carry the raw interleaved I/Q `pcm`, `sample_rate`, `timestamp` and `received_at`, and `values` gives the samples as complex numbers with 1.0 equal to the server's full scale. The server's AGC normalises the amplitude, so use the phase, not the level:
+
+```python
+from openwebrx_client import Client, FmFlatDemodulator, IQBlock
+
+with Client("https://sdr.example.org/") as client:
+    client.select_profile("6m (51MHz centre)")
+    client.set_modulation("iq")
+    client.set_frequency(50_660_000)
+    client.squelch_off()
+    demod = FmFlatDemodulator(client.hd_audio_rate)
+    for event in client.events():
+        if isinstance(event, IQBlock):
+            audio = demod.process(event.values)
+            print(event.timestamp, len(audio), demod.hz_per_unit)
+```
+
+`FmFlatDemodulator` output is in units of its `full_scale_hz`, which defaults to half the sample rate: at 48 kHz, 1.0 is 24000 Hz of deviation. It has no de-emphasis, no audio filter and no AGC, and `dc_block=True` adds an optional one-pole DC block.
+
 Useful methods:
 
 - `client.profiles` and `client.select_profile(name_or_id)`
 - `client.set_frequency(hz)` and `client.set_offset_frequency(hz)`
-- `client.set_modulation("nfm")`, `set_filter(low, high)`, `set_squelch(db)`
-- `client.squelch_off()`
+- `client.set_modulation("nfm")`, or `"iq"` for complex baseband
+- `set_filter(low, high)`, `set_squelch(db)` and `client.squelch_off()`
 - `client.config` for the latest server configuration
 
 A profile is selected automatically when `set_frequency` needs one, as long as the receiver advertises a profile covering the frequency. Frequencies outside every profile raise `TuningError`; the client does not move the receiver's SDR centre.
 
 The client reconnects after a dropped connection with a delay that starts at ten seconds and doubles to a maximum of five minutes. A `backoff` message from the server is different: the server is refusing clients, so the client stops and raises `ServerBusy` rather than knocking again.
 
-## Audio modes
+## Audio modes and IQ
 
-On OpenWebRX+ the `iq` mode is the only undemodulated output. It delivers 48 kHz complex baseband as two channels after the channel selector and an AGC; it is not raw SDR-rate IQ. `openwebrx-rec --mod iq` writes it as a stereo WAV. No mode gives flat FM audio: NFM always uses its fixed de-emphasis and band-limit FIR, and WFM and BCFM always use the configured de-emphasis (50 microseconds by default). A listener cannot turn either off. AM, SAM and SSB have AGC that a listener also cannot turn off; the AGC profiles and the WFM time constant are server settings.
+On OpenWebRX+ the `iq` mode is the only undemodulated output. It delivers 48 kHz complex baseband as two channels after the channel selector and its complex AGC; it is not raw SDR-rate IQ. The AGC only scales amplitude, so the phase is intact and the absolute level is not calibrated. The selector's default 0 to 48000 Hz bandpass is all-pass at 48 kHz; `--filter` narrows it before the AGC. `openwebrx-rec --mod iq` writes the I/Q as a stereo WAV at 48 kHz. Keep `hd_output_rate` at 48000 for `iq`.
+
+`FmFlatDemodulator` and `--demod fm-flat` turn that IQ into flat FM audio: a plain phase-difference discriminator, with no de-emphasis, no audio filter and no AGC, plus an optional DC block in the library. The output rate is the IQ rate, and 1.0 is 24000 Hz of deviation at 48 kHz. Use this route for measuring a transmitter's audio response; the receiver's own NFM, WFM and BCFM chains always apply a de-emphasis and band limit that a listener cannot turn off. Record `--mod iq` instead if you want to choose your own discriminator, filter or analysis method.
+
+With no carrier, the discriminator output of band noise is white, not rising: the familiar 6 dB per octave FM noise slope is what noise on a carrier does. The absence of the NFM edges at 300 Hz and 3.7 kHz is the useful check on a noise-only recording.
+
+AM, SAM and SSB have AGC that a listener also cannot turn off; the AGC profiles and the WFM time constant are server settings.
 
 ## Being a polite client
 

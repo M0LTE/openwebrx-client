@@ -11,9 +11,9 @@ from array import array
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Union
 
-from .events import AudioBlock, SMeterReading, WaterfallRow
+from .events import AudioBlock, IQBlock, SMeterReading, WaterfallRow
 
 UTC_ACCURACY_MS = 250
 WATERFALL_SPAN_HZ = 10000
@@ -79,11 +79,13 @@ class Recorder:
         waterfall: bool = False,
         waterfall_span_hz: int = WATERFALL_SPAN_HZ,
         split_seconds: float = 600.0,
+        label: Optional[str] = None,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.frequency = int(frequency)
         self.modulation = modulation
+        self.label = label
         self.low_cut = int(low_cut)
         self.high_cut = int(high_cut)
         self.squelch = int(squelch)
@@ -122,7 +124,7 @@ class Recorder:
             return []
         return self._close_current()
 
-    def add_audio(self, block: AudioBlock) -> List[str]:
+    def add_audio(self, block: Union[AudioBlock, IQBlock]) -> List[str]:
         lines: List[str] = []
         if self._closed:
             return lines
@@ -166,7 +168,7 @@ class Recorder:
         current.peak = max(current.peak, peak)
         return lines
 
-    def _open_recording(self, block: AudioBlock, gap: float) -> _Recording:
+    def _open_recording(self, block: Union[AudioBlock, IQBlock], gap: float) -> _Recording:
         moment = block.timestamp.astimezone(timezone.utc)
         frequency = "{:.3f}MHz".format(self.frequency / 1e6)
         base = "{}_{}_{}".format(
@@ -174,6 +176,8 @@ class Recorder:
             frequency,
             _safe_name(self.modulation),
         )
+        if self.label:
+            base += "_" + _safe_name(self.label)
         path = self.out_dir / (base + ".wav")
         counter = 2
         while path.exists():

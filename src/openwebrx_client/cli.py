@@ -7,11 +7,21 @@ import argparse
 import math
 import re
 import sys
+from datetime import timedelta
 
 from . import __version__
 from .client import Client
+from .demod import FmFlatDemodulator, float_to_pcm16
 from .errors import OpenWebRXError, ServerBusy
-from .events import AudioBlock, Notice, Reconnected, Reconnecting, SMeterReading, WaterfallRow
+from .events import (
+    AudioBlock,
+    IQBlock,
+    Notice,
+    Reconnected,
+    Reconnecting,
+    SMeterReading,
+    WaterfallRow,
+)
 from .recording import Recorder
 
 
@@ -109,13 +119,18 @@ def _print_list(client: Client) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="openwebrx-rec",
-        description="Record audio from an OpenWebRX or OpenWebRX+ receiver.",
+        description="Record audio or IQ from an OpenWebRX or OpenWebRX+ receiver.",
     )
     parser.add_argument("url", help="receiver URL, for example https://sdr.example.org/")
     parser.add_argument("--list", action="store_true", help="list profiles and exit")
     parser.add_argument("--freq", type=parse_frequency, help="frequency to tune, for example 50.660M")
-    parser.add_argument("--mod", default="nfm", help="modulation name, for example nfm, am, usb, lsb or cw")
-    parser.add_argument("--filter", type=parse_filter, help="audio filter edges in Hz, for example -4000:4000")
+    parser.add_argument("--mod", help="modulation name, for example nfm, am, usb, lsb, cw or iq")
+    parser.add_argument(
+        "--demod",
+        choices=["fm-flat"],
+        help="demodulate iq locally instead of recording it; fm-flat is a plain phase discriminator",
+    )
+    parser.add_argument("--filter", type=parse_filter, help="filter edges in Hz, for example -4000:4000")
     parser.add_argument("--squelch", type=parse_squelch, default="off", help="squelch in dB, or off")
     parser.add_argument("--out", help="directory for recordings")
     parser.add_argument("--profile", help="profile id or name; chosen from the frequency when omitted")
@@ -152,6 +167,13 @@ def main(argv=None) -> int:
         parser.error("--duration must be positive")
     if args.rate <= 0:
         parser.error("--rate must be positive")
+
+    if args.demod is not None:
+        if args.mod is not None and args.mod.lower() != "iq":
+            parser.error("--demod fm-flat records iq; do not combine it with --mod {}".format(args.mod))
+        args.mod = "iq"
+    elif args.mod is None:
+        args.mod = "nfm"
 
     client = Client(args.url, output_rate=args.rate)
     try:
@@ -220,6 +242,15 @@ def main(argv=None) -> int:
             )
         )
 
+        demod = None
+        if args.demod == "fm-flat":
+            demod = FmFlatDemodulator(client.hd_audio_rate)
+            print(
+                "flat FM discriminator: {} Hz output, 1.0 = {:.0f} Hz deviation".format(
+                    client.hd_audio_rate, demod.hz_per_unit
+                )
+            )
+
         try:
             recorder = Recorder(
                 args.out,
@@ -231,6 +262,7 @@ def main(argv=None) -> int:
                 waterfall=args.waterfall,
                 waterfall_span_hz=args.waterfall_span,
                 split_seconds=args.split,
+                label="fmflat" if demod is not None else None,
             )
         except OSError as exc:
             print("error: cannot write to {}: {}".format(args.out, exc))
@@ -239,7 +271,26 @@ def main(argv=None) -> int:
         recorded = 0.0
         try:
             for event in client.events():
-                if isinstance(event, AudioBlock):
+                if isinstance(event, IQBlock):
+                    if demod is None:
+                        block = event
+                    else:
+                        flat = demod.process(event.values)
+                        if not flat:
+                            continue
+                        block = AudioBlock(
+                            pcm=float_to_pcm16(flat),
+                            sample_rate=event.sample_rate,
+                            channels=1,
+                            timestamp=event.timestamp + timedelta(seconds=1.0 / event.sample_rate),
+                            received_at=event.received_at,
+                        )
+                    recorded += block.duration
+                    for line in recorder.add_audio(block):
+                        print(line)
+                    if args.duration is not None and recorded >= args.duration:
+                        break
+                elif isinstance(event, AudioBlock) and demod is None:
                     recorded += event.duration
                     for line in recorder.add_audio(event):
                         print(line)

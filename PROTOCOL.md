@@ -115,9 +115,9 @@ Every binary websocket message starts with one type byte:
 | 0x02 | normal audio |
 | 0x03 | secondary demodulator FFT |
 | 0x04 | HD audio |
-| 0x06 | HD stereo audio (OpenWebRX+) |
+| 0x06 | HD stereo audio (OpenWebRX+), or interleaved I/Q in `iq` mode |
 
-Types 0x05 and above 0x06 were not observed. The type byte is not part of the payload.
+Types 0x05 and above 0x06 were not observed. The type byte is not part of the payload. Type 0x06 is the same frame whether it carries broadcast FM stereo or I/Q; the client knows which from the modulation it selected.
 
 The audio and FFT payloads are either uncompressed or ADPCM compressed. The choice comes from `config.audio_compression` and `config.fft_compression`, whose values are `"adpcm"` or `"none"`. OpenWebRX and OpenWebRX+ default both to `adpcm`.
 
@@ -154,6 +154,7 @@ When `audio_compression` is `none`, the type 0x02 payload is raw signed 16-bit l
 
 - Normal audio is generated at the client's `output_rate`, default 12000 Hz on this client and in a typical browser.
 - HD audio is generated at the client's `hd_output_rate`, default 48000 Hz. This applies to WFM and BCFM.
+- `iq` is fixed at 48000 samples per second by the server's chain. The selector runs at the client's `hd_output_rate` for this mode, and the client audio chain then resamples from the mode's fixed 48000 Hz if the two differ. Keep `hd_output_rate` at 48000 for `iq`; other values mix the two rates in the upstream server.
 - The server does not send an audio sample rate in the stream. Use the rate you requested, and use `hd_output_rate` for types 0x04 and 0x06.
 - The rate can change after a profile change. A recorder should start a new file when it does.
 
@@ -255,11 +256,27 @@ The FIR response can be evaluated directly from the 79 coefficients used by the 
 
 The filter predicts the measured passband shape from 300 to 3500 Hz within about 2 dB, with a small extra rolloff toward 3.5 kHz that is consistent with the selector filter and the measurement. The 4 kHz numbers do not agree: the FIR predicts -45.3 dB but the recording measures -27.2 dB. The measurement is 18 dB above the filter stopband, and the flat approximately -27 dB level continues to 4.5, 5 and 5.5 kHz. That plateau is a floor in the measurement chain, most likely ADPCM quantisation or aliasing, not the FIR response. The code's intended cut is the -20 dB point at 3700 Hz and the zero at Nyquist. The measured response therefore confirms the de-emphasis and band-limit shape, but the REPORT.md value at 4 kHz should not be read as the filter's stopband depth.
 
+### The iq path in detail
+
+`iq` is an OpenWebRX+ mode (`OWRX+ owrx/modes.py:146`); stock OpenWebRX has no IQ mode. `_getDemodulator` maps it to `IqStream` (`OWRX+ owrx/dsp.py:662-664`), which is a `FixedAudioRateChain` and `HdStereo` at 48000 samples per second (`OWRX+ csdr/chain/analog.py:197-206`). The chain contains one worker, a complex AGC. Everything else that the IQ has been through happened in the selector before the demodulator. In order:
+
+1. **Complex frequency shift.** The selector shifts by `-offset_freq / input_rate` (`OWRX+ csdr/chain/selector.py:132-140`). The tuned frequency ends up at 0 Hz, positive frequencies above it and negative below.
+
+2. **Decimation to the selector rate.** The input is the SDR rate. For `iq`, `_getSelectorOutputRate` returns the client's `hd_output_rate`, because `IqStream` is `HdAudio` (`OWRX+ owrx/dsp.py:161-169`). With the default 48000 the selector runs at 48 kHz. The decimator is an integer `FirDecimate` with an anti-alias lowpass at half the output rate and a transition of 0.15 times the output rate, followed by a fractional decimator when the ratio is not an integer (`OWRX+ csdr/chain/selector.py:10-40`). At 48 kHz the complex channel is therefore flat to about 20 kHz and rolls off to the 24 kHz Nyquist edge. This is a lowpass after the shift, so it is symmetrical about the tuned frequency.
+
+3. **Complex bandpass.** The mode's bandpass is 0 to 48000 Hz (`OWRX+ owrx/modes.py:146`). The selector divides the edges by the selector rate, giving 0 to 1.0, and builds a complex FIR bandpass with a 320 Hz transition at that rate (`OWRX+ csdr/chain/selector.py:115-118, 159-166`). The tap generator builds a real lowpass of width `(high - low) / 2` and shifts it by `(high + low) / 2` (`csdr+ src/lib/fir.cpp:181-205`). With the default edges the prototype cutoff is 0.5, whose windowed-sinc taps are exactly a delta at the centre, and the shift only alternates their sign. The default bandpass is therefore all-pass: it does not shape the IQ at all. A client that sends narrower `low_cut` and `high_cut` gets a normal complex bandpass, asymmetric around 0 Hz if the edges are asymmetric, and the filter runs before the AGC. Sending null edges removes the bandpass entirely (`OWRX+ owrx/dsp.py:244-251`).
+
+4. **Squelch.** The selector's complex-power squelch sits after the bandpass and gates the complex signal before the AGC (`OWRX+ csdr/chain/selector.py:107-111, 145-147`). The browser's and this client's default is -150 dB, which leaves it open. A real squelch level would gate IQ to zero, so keep it off for IQ.
+
+5. **Complex AGC.** `IqStream` constructs `Agc(Format.COMPLEX_FLOAT)` without calling `setProfile` (`OWRX+ csdr/chain/analog.py:197-206`), so the library defaults apply, not one of the named Slow/Laggy/Mid/Fast profiles: reference 0.8, attack 0.1, decay 0.001, hang 200 samples, maximum gain 65535, 100 samples of look-ahead and an initial gain of 1.0 (`csdr+ include/agc.hpp:62-69`). At 48 kHz the hang is 4.17 ms and the look-ahead 2.08 ms. The loop follows a running peak envelope (`csdr+ src/lib/agc.cpp:73-118`). The complex `scale` multiplies by the gain and, when the result would exceed unit magnitude, divides the whole complex value by its magnitude (`csdr+ src/lib/agc.cpp:172-177`). That is a positive real gain at every sample: it changes the amplitude and never the phase. The absolute level is meaningless, the phase is not. The AGC cannot be disabled from the client; none of the client-writable DSP properties controls it (`OWRX+ owrx/dsp.py:455-470`).
+
+6. **Conversion and framing.** The complex float samples are converted to complex short by multiplying each component by 32767 and truncating (`csdr+ src/lib/converter.cpp:52-56`). `ClientAudioChain` then applies the stereo ADPCM encoder (`OWRX+ csdr/chain/clientaudio.py:14-26, 68-70`), so the IQ arrives as binary type 0x06: `SYNC`, four little-endian 16-bit state values (I step index and predictor, then Q), then 1001 pairs of bytes, exactly the HD stereo framing described above, with I in the place of left and Q in the place of right. With `audio_compression` `none` the payload is raw interleaved signed 16-bit I and Q instead. If the client's `hd_output_rate` is 48000 there is no resampler; the IQ blocks are exactly as the selector produced them.
+
+The result is complex baseband at 48 kHz, centred on the tuned frequency, with the channel shape of the selector, an amplitude normalisation, and 16-bit and ADPCM quantisation. There is no demodulation, no de-emphasis, no audio filter and no audio AGC anywhere in the path. It is not raw SDR-rate IQ and not IQ from before the selector. A client-side phase-difference discriminator therefore sees the phase the selector delivered.
+
 ### Flat audio and undemodulated IQ
 
-No mode offered to a web client gives flat, non-de-emphasised FM audio.
-
-`iq` is the closest thing to an undemodulated output. It is a normal analog mode in OpenWebRX+ (`OWRX+ owrx/modes.py:146`) and is sent to web clients with the other client modes (`OWRX+ owrx/connection.py:195-196`; the analog buttons are generated in `OWRX+ htdocs/lib/DemodulatorPanel.js:55-73`). `_getDemodulator` maps it to `IqStream` (`OWRX+ owrx/dsp.py:662-664`). `IqStream` has only a complex AGC, is `FixedAudioRateChain` and `HdStereo`, and fixes its rate at 48000 (`OWRX+ csdr/chain/analog.py:197-206`). The selector output is 48 kHz (`OWRX+ owrx/dsp.py:161-169`), the mode bandpass is 0 to 48000 Hz at that rate (`OWRX+ owrx/modes.py:146`), and the client audio chain converts complex float to complex short and applies stereo ADPCM when `audio_compression` is `adpcm` (`OWRX+ csdr/chain/clientaudio.py:14-26, 68-70`). It is sent as binary type 0x06 (`OWRX+ owrx/connection.py:498-499`), so the two channels are I and Q interleaved. A custom client can disable the selector bandpass by sending null `low_cut` and `high_cut` (`OWRX+ owrx/dsp.py:244-251`; `OWRX+ csdr/chain/selector.py:159-166`), but the selector's frequency shift and decimation to 48 kHz and the complex AGC remain. It is not the raw SDR sample stream at the SDR rate, and the standard web client has no IQ display; it receives the complex baseband as stereo audio.
+No mode offered to a web client gives flat, non-de-emphasised FM audio. `iq` is undemodulated, not flat audio: the client has to discriminate it itself, and this package's `FmFlatDemodulator` does that. The server-side details are above.
 
 `empty` is not a useful audio or IQ path. `Empty` has no workers and its `setWriter` is a no-op (`OWRX+ csdr/chain/analog.py:172-180`). It is not in the mode list (`OWRX+ owrx/modes.py:136-146`; `EmptyMode` is defined at `.../modes.py:45` and is only used as the underlying mode of some digital service modes, for example `.../modes.py:220-238`). A custom client can send `mod: "empty"` because the validator accepts any lowercase name (`OWRX+ owrx/dsp.py:433-439`), but the chain produces no audio. It is not a raw path.
 
