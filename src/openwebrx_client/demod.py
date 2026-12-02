@@ -70,6 +70,11 @@ class FmFlatDemodulator:
         """Frequency deviation represented by an output value of 1.0."""
         return self.full_scale_hz
 
+    @property
+    def primed(self) -> bool:
+        """True once a sample is held, so the next block yields one output per input."""
+        return self._previous is not None
+
     def reset(self) -> None:
         self._previous = None
         self._dc_input = 0.0
