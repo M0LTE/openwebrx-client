@@ -421,7 +421,9 @@ class Client:
                 self._backoff = min(self._backoff * 2.0, BACKOFF_MAX)
                 continue
 
-            self._backoff = BACKOFF_START
+            # A connection that then stays up for BACKOFF_STABLE_SECONDS
+            # resets this; one that drops quickly waits longer next time.
+            self._backoff = min(self._backoff * 2.0, BACKOFF_MAX)
             self._connected_at = time.time()
             gap = (
                 max(0.0, time.time() - last_audio_end)
