@@ -115,3 +115,17 @@ def test_fft_uncompressed_reference():
     assert row.end_frequency == 100004000
     assert row.hz_per_bin == 2000.0
     assert row.bin_frequency(0) == 99997000.0
+
+
+def test_stereo_pair_split_across_messages_keeps_the_channels_paired():
+    payload = bytes((index * 37 + 11) % 256 for index in range(2002))
+    data = b"SYNC" + struct.pack("<hhhh", 0, 0, 0, 0) + payload
+
+    whole = ImaAdpcmDecoder()
+    left, right = whole.decode_stereo_with_sync(data)
+
+    split = ImaAdpcmDecoder()
+    left_a, right_a = split.decode_stereo_with_sync(data[:101])
+    left_b, right_b = split.decode_stereo_with_sync(data[101:])
+    assert list(left_a) + list(left_b) == list(left)
+    assert list(right_a) + list(right_b) == list(right)

@@ -66,6 +66,8 @@ class ImaAdpcmDecoder:
         self.ch2_step_index = 0
         self.ch2_predictor = 0
         self.ch2_step = 0
+        # A stereo pair split across two websocket messages.
+        self.stereo_carry = b""
 
     def _decode_nibble(self, nibble: int, channel: int = 0) -> int:
         if channel == 0:
@@ -161,11 +163,17 @@ class ImaAdpcmDecoder:
         """Decode an interleaved stereo stream with sync headers.
 
         Returns two arrays, one per channel, as the browser decoder does.
+        Unlike the browser, a message that ends between the two bytes of a
+        pair keeps the first byte for the next call, so the channels never
+        swap.
         """
         left: list[int] = []
         right: list[int] = []
         left_append = left.append
         right_append = right.append
+        if self.stereo_carry:
+            data = self.stereo_carry + bytes(data)
+            self.stereo_carry = b""
         index = 0
         length = len(data)
         while index < length:
@@ -190,11 +198,14 @@ class ImaAdpcmDecoder:
                     self.sync_counter = 1000
                     self.phase = 2
             else:
+                if index + 1 >= length:
+                    # Keep the I byte until its Q byte arrives, so the
+                    # channels stay paired across message boundaries.
+                    self.stereo_carry = bytes(data[index:])
+                    break
                 left_append(self._decode_nibble(byte & 0x0F))
                 left_append(self._decode_nibble((byte >> 4) & 0x0F))
                 index += 1
-                if index >= length:
-                    break
                 byte = data[index]
                 right_append(self._decode_nibble(byte & 0x0F, channel=1))
                 right_append(self._decode_nibble((byte >> 4) & 0x0F, channel=1))
