@@ -22,7 +22,39 @@ from .events import (
     SMeterReading,
     WaterfallRow,
 )
-from .recording import Recorder
+from .recording import DISCONTINUITY_SECONDS, Recorder
+
+
+class _FlatStream:
+    """Feeds IQ blocks to the discriminator without joining across a gap."""
+
+    def __init__(self, demod: FmFlatDemodulator) -> None:
+        self.demod = demod
+        self._expected = None
+
+    def reset(self) -> None:
+        self.demod.reset()
+        self._expected = None
+
+    def process(self, event: IQBlock):
+        if self._expected is None or abs(
+            (event.timestamp - self._expected).total_seconds()
+        ) > DISCONTINUITY_SECONDS:
+            self.demod.reset()
+        self._expected = event.timestamp + timedelta(seconds=event.duration)
+        # The first sample of a stream has no previous phase and gives no
+        # output, so only that block starts one sample late.
+        shift = 0.0 if self.demod.primed else 1.0 / event.sample_rate
+        flat = self.demod.process(event.values)
+        if not flat:
+            return None
+        return AudioBlock(
+            pcm=float_to_pcm16(flat),
+            sample_rate=event.sample_rate,
+            channels=1,
+            timestamp=event.timestamp + timedelta(seconds=shift),
+            received_at=event.received_at,
+        )
 
 
 def _parse_scaled(text: str) -> float:
@@ -243,8 +275,10 @@ def main(argv=None) -> int:
         )
 
         demod = None
+        flat_stream = None
         if args.demod == "fm-flat":
             demod = FmFlatDemodulator(client.hd_audio_rate)
+            flat_stream = _FlatStream(demod)
             print(
                 "flat FM discriminator: {} Hz output, 1.0 = {:.0f} Hz deviation".format(
                     client.hd_audio_rate, demod.hz_per_unit
@@ -272,19 +306,12 @@ def main(argv=None) -> int:
         try:
             for event in client.events():
                 if isinstance(event, IQBlock):
-                    if demod is None:
+                    if flat_stream is None:
                         block = event
                     else:
-                        flat = demod.process(event.values)
-                        if not flat:
+                        block = flat_stream.process(event)
+                        if block is None:
                             continue
-                        block = AudioBlock(
-                            pcm=float_to_pcm16(flat),
-                            sample_rate=event.sample_rate,
-                            channels=1,
-                            timestamp=event.timestamp + timedelta(seconds=1.0 / event.sample_rate),
-                            received_at=event.received_at,
-                        )
                     recorded += block.duration
                     for line in recorder.add_audio(block):
                         print(line)
@@ -301,6 +328,8 @@ def main(argv=None) -> int:
                 elif isinstance(event, SMeterReading):
                     recorder.add_smeter(event)
                 elif isinstance(event, Reconnecting):
+                    if flat_stream is not None:
+                        flat_stream.reset()
                     for line in recorder.break_stream():
                         print(line)
                     print("reconnecting in {:.0f} s: {}".format(event.delay, event.reason))

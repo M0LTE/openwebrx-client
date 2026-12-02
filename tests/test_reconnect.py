@@ -164,3 +164,22 @@ def test_reconnect_restores_iq_mode(monkeypatch):
     assert receiver.modulations == ["iq", "iq"]
     assert iq == 2
     assert reconnected is not None
+
+
+def test_backoff_grows_when_reconnects_keep_dropping(monkeypatch):
+    client = Client("http://127.0.0.1:1/")
+    monkeypatch.setattr(client, "_reconnect", lambda: None)
+    monkeypatch.setattr(client, "_sleep", lambda delay: False)
+    monkeypatch.setattr(client, "_close_socket", lambda: None)
+
+    delays = []
+    for _ in range(4):
+        # Each new connection drops again straight away.
+        for event in client._recover("dropped"):
+            if isinstance(event, Reconnecting):
+                delays.append(event.delay)
+    assert delays == [10.0, 20.0, 40.0, 80.0]
+
+    client._connected_at = time.time() - client_module.BACKOFF_STABLE_SECONDS
+    events = list(client._recover("dropped"))
+    assert events[0].delay == 10.0

@@ -17,7 +17,9 @@ from .events import AudioBlock, IQBlock, SMeterReading, WaterfallRow
 
 UTC_ACCURACY_MS = 250
 WATERFALL_SPAN_HZ = 10000
-GAP_SPLIT_SECONDS = 1.0
+# Blocks from one sample clock are exactly contiguous, so any larger step
+# means the protocol re-anchored the clock after a stall.
+DISCONTINUITY_SECONDS = 0.01
 
 
 def _utc_text(moment: datetime, milliseconds: bool = True) -> str:
@@ -147,7 +149,7 @@ class Recorder:
         current = self._current
         if current.samples > 0 and current.last_end is not None:
             gap = (block.timestamp - current.last_end).total_seconds()
-            if gap > GAP_SPLIT_SECONDS:
+            if gap > DISCONTINUITY_SECONDS:
                 lines.extend(self._close_current())
                 self._current = self._open_recording(block, gap)
                 lines.append("recording {}".format(self._current.path))

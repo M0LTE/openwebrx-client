@@ -162,6 +162,34 @@ def test_recorder_starts_a_new_file_on_a_long_gap(tmp_path):
     assert float(rows[2][11]) == pytest.approx(2.0)
 
 
+def test_recorder_splits_when_the_protocol_reanchors_its_clock(tmp_path):
+    # A 0.8 s stall makes the protocol re-anchor its sample clock, because
+    # the next block arrives more than a second after the expected end.  The
+    # file must split there, or the index puts the later audio 0.8 s early.
+    from openwebrx_client.protocol import Protocol
+
+    now = [1767225600.0]
+    protocol = Protocol(clock=lambda: now[0])
+    protocol.handle_text('{"type":"config","value":{"audio_compression":"none"}}')
+    recorder = _recorder(tmp_path, split_seconds=600.0)
+    samples = 4000
+    frame = b"\x02" + b"\x00\x00" * samples
+    for index in range(13):
+        if index == 10:
+            now[0] += 0.8
+        now[0] += samples / 12000.0
+        for block in protocol.handle_binary(frame):
+            recorder.add_audio(block)
+    recorder.close()
+
+    with (tmp_path / "index.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert len(rows) == 3
+    assert int(rows[1][3]) == 40000
+    assert int(rows[2][3]) == 12000
+    assert float(rows[2][11]) == pytest.approx(0.8)
+
+
 def test_recorder_waterfall_csv(tmp_path):
     start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
     recorder = _recorder(tmp_path, waterfall=True, waterfall_span_hz=10000)

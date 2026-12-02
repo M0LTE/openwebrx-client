@@ -120,3 +120,50 @@ def test_dc_block_leaves_an_audio_tone_alone():
 def test_float_to_pcm16_scales_and_clips():
     packed = float_to_pcm16([0.0, 1.0, -1.0, 2.0, -2.0])
     assert struct.unpack("<5h", packed) == (0, 32767, -32767, 32767, -32768)
+
+
+def _iq_block(timestamp, values):
+    from openwebrx_client.events import IQBlock
+
+    pairs = []
+    for value in values:
+        pairs.append(int(round(value.real * 32767)))
+        pairs.append(int(round(value.imag * 32767)))
+    return IQBlock(
+        pcm=struct.pack("<{}h".format(len(pairs)), *pairs),
+        sample_rate=RATE,
+        timestamp=timestamp,
+        received_at=timestamp,
+    )
+
+
+def test_flat_stream_timestamps_are_contiguous_across_blocks():
+    from datetime import datetime, timedelta, timezone
+
+    from openwebrx_client.cli import _FlatStream
+
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    tone = _phasor(1000.0, 960)
+    stream = _FlatStream(FmFlatDemodulator(RATE))
+    first = stream.process(_iq_block(start, tone[:480]))
+    second = stream.process(_iq_block(start + timedelta(seconds=480 / RATE), tone[480:]))
+    assert first.samples == 479
+    assert first.timestamp == start + timedelta(seconds=1 / RATE)
+    assert second.samples == 480
+    assert second.timestamp == first.timestamp + timedelta(seconds=first.duration)
+
+
+def test_flat_stream_does_not_difference_across_a_gap():
+    from datetime import datetime, timedelta, timezone
+
+    from openwebrx_client.cli import _FlatStream
+
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    stream = _FlatStream(FmFlatDemodulator(RATE))
+    stream.process(_iq_block(start, _phasor(1000.0, 480)))
+    # After a gap the carrier phase is unrelated to the last sample held.
+    later = _phasor(1000.0, 480, phase=math.pi * 0.9)
+    block = stream.process(_iq_block(start + timedelta(seconds=5), later))
+    values = struct.unpack("<{}h".format(block.samples), block.pcm)
+    assert block.samples == 479
+    assert max(abs(value) for value in values) < 1400
