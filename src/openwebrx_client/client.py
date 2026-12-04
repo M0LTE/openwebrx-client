@@ -240,6 +240,11 @@ class Client:
         return self.protocol.modulation
 
     @property
+    def audio_compression(self) -> str:
+        """The coding the receiver is sending: ``adpcm`` or ``none``."""
+        return self.protocol.audio_compression
+
+    @property
     def filter(self):
         return self.protocol.low_cut, self.protocol.high_cut
 
@@ -349,6 +354,7 @@ class Client:
         self._send_json(self.protocol.demod_message())
         self._send_json(Protocol.start_message())
         self._dsp_started = True
+        self.protocol.begin_stream()
 
     def _send_params_if_running(self) -> None:
         if self._dsp_started and self._ws is not None:
@@ -506,6 +512,7 @@ class Client:
             self._pending.append(event)
 
     def _close_socket(self) -> None:
+        self.protocol.end_stream()
         if self._ws_context is not None:
             try:
                 self._ws_context.__exit__(None, None, None)

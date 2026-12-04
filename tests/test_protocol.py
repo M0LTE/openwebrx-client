@@ -12,6 +12,7 @@ from openwebrx_client.events import (
     IQBlock,
     ProfilesChanged,
     SMeterReading,
+    StreamMoved,
 )
 from openwebrx_client.protocol import Profile, Protocol
 
@@ -275,3 +276,81 @@ def test_iq_timestamps_advance_by_sample_count():
     now[0] = 1000.1
     second = protocol.handle_binary(b"\x06" + b"\x00\x00" * 2 * 4800)[0]
     assert (second.timestamp - first.timestamp).total_seconds() == pytest.approx(0.1)
+
+
+def test_stream_move_is_reported_only_while_a_stream_is_active():
+    protocol = Protocol()
+    _config(
+        protocol,
+        sdr_id="s",
+        profile_id="p",
+        center_freq=100000000,
+        samp_rate=2000000,
+    )
+    # A config change before the demodulator starts is this client's own
+    # tuning, or the initial handshake, and is not a move.
+    assert not any(
+        isinstance(event, StreamMoved)
+        for event in _config(protocol, fft_size=4096)
+    )
+
+    protocol.begin_stream()
+    events = _config(protocol, center_freq=145000000)
+    moved = [event for event in events if isinstance(event, StreamMoved)]
+    assert len(moved) == 1
+    assert moved[0].reason == "centre"
+    assert moved[0].previous_center_frequency == 100000000
+    assert moved[0].center_frequency == 145000000
+    assert moved[0].previous_profile_id == "p"
+    assert moved[0].profile_id == "p"
+
+    events = _config(
+        protocol,
+        profile_id="q",
+        center_freq=430000000,
+        samp_rate=500000,
+    )
+    moved = [event for event in events if isinstance(event, StreamMoved)]
+    assert len(moved) == 1
+    assert moved[0].reason == "profile"
+    assert moved[0].profile_id == "q"
+
+
+def test_stream_move_waits_for_a_complete_new_config():
+    protocol = Protocol()
+    _config(
+        protocol,
+        sdr_id="s",
+        profile_id="p",
+        center_freq=100000000,
+        samp_rate=2000000,
+    )
+    protocol.begin_stream()
+
+    # The server first sends a partial config with the identity removed.
+    events = _config(protocol, sdr_id="s", profile_id="q", center_freq=None, samp_rate=None)
+    assert not any(isinstance(event, StreamMoved) for event in events)
+    events = _config(protocol, center_freq=145000000, samp_rate=2000000)
+    moved = [event for event in events if isinstance(event, StreamMoved)]
+    assert len(moved) == 1
+    assert moved[0].reason == "profile"
+
+    protocol.end_stream()
+    assert not any(
+        isinstance(event, StreamMoved)
+        for event in _config(protocol, center_freq=435000000)
+    )
+
+
+def test_a_non_identity_config_change_is_not_a_stream_move():
+    protocol = Protocol()
+    _config(
+        protocol,
+        sdr_id="s",
+        profile_id="p",
+        center_freq=100000000,
+        samp_rate=2000000,
+    )
+    protocol.begin_stream()
+    events = _config(protocol, fft_size=4096, audio_compression="none")
+    assert not any(isinstance(event, StreamMoved) for event in events)

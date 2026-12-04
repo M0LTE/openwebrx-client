@@ -20,6 +20,7 @@ from .events import (
     Reconnected,
     Reconnecting,
     SMeterReading,
+    StreamMoved,
     WaterfallRow,
 )
 from .recording import DISCONTINUITY_SECONDS, Recorder
@@ -116,6 +117,27 @@ def _mhz(hz) -> str:
     return "{:.6f} MHz".format(hz / 1e6)
 
 
+def _stream_move_text(event: StreamMoved) -> str:
+    """One plain line for a receiver moved by another listener.
+
+    The recorder stops rather than retuning.  The other listener chose the
+    new tuning on a shared receiver, and moving it back would take the
+    receiver from them; the wanted frequency may not even be in the profile
+    they selected.
+    """
+    before = _mhz(event.previous_center_frequency)
+    after = _mhz(event.center_frequency)
+    if event.reason == "profile":
+        what = "profile"
+    elif event.reason == "sdr":
+        what = "device"
+    else:
+        what = "centre frequency"
+    return "stopped: another listener changed the {} from {} to {}; recording stopped".format(
+        what, before, after
+    )
+
+
 def _rate(hz) -> str:
     if hz is None:
         return "unknown"
@@ -164,6 +186,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--filter", type=parse_filter, help="filter edges in Hz, for example -4000:4000")
     parser.add_argument("--squelch", type=parse_squelch, default="off", help="squelch in dB, or off")
+    parser.add_argument(
+        "--require-uncompressed-iq",
+        action="store_true",
+        help="stop unless the receiver sends IQ with audio_compression none",
+    )
     parser.add_argument("--out", help="directory for recordings")
     parser.add_argument("--profile", help="profile id or name; chosen from the frequency when omitted")
     parser.add_argument("--split", type=float, default=600.0, help="file length in seconds, default 600")
@@ -206,6 +233,9 @@ def main(argv=None) -> int:
         args.mod = "iq"
     elif args.mod is None:
         args.mod = "nfm"
+
+    if args.require_uncompressed_iq and args.mod != "iq":
+        parser.error("--require-uncompressed-iq requires --mod iq or --demod fm-flat")
 
     client = Client(args.url, output_rate=args.rate)
     try:
@@ -274,6 +304,24 @@ def main(argv=None) -> int:
             )
         )
 
+        if args.mod == "iq":
+            compression = client.audio_compression
+            if compression == "none":
+                print("iq uncompressed")
+            elif compression == "adpcm":
+                print(
+                    "iq compression adpcm: quantisation noise is added to I, Q "
+                    "and the phase"
+                )
+            else:
+                print("iq compression {}".format(compression))
+            if args.require_uncompressed_iq and compression != "none":
+                print(
+                    "stopped: receiver audio compression is {}; uncompressed IQ "
+                    "was required".format(compression)
+                )
+                return 3
+
         demod = None
         flat_stream = None
         if args.demod == "fm-flat":
@@ -327,6 +375,11 @@ def main(argv=None) -> int:
                     recorder.add_waterfall(event)
                 elif isinstance(event, SMeterReading):
                     recorder.add_smeter(event)
+                elif isinstance(event, StreamMoved):
+                    for line in recorder.break_stream():
+                        print(line)
+                    print(_stream_move_text(event))
+                    break
                 elif isinstance(event, Reconnecting):
                     if flat_stream is not None:
                         flat_stream.reset()

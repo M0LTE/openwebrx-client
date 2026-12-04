@@ -24,6 +24,7 @@ from .events import (
     Notice,
     ProfilesChanged,
     SMeterReading,
+    StreamMoved,
     WaterfallRow,
 )
 
@@ -146,6 +147,12 @@ class Protocol:
         self.last_audio_end_epoch: Optional[float] = None
         self._last_config_epoch = 0.0
 
+        # Set by the client when the demodulator starts.  A complete config
+        # whose identity differs while this is true came from another
+        # listener, because this client does not retune a running stream.
+        self.stream_active = False
+        self._stream_identity: Optional[Tuple[str, str, int]] = None
+
     # ------------------------------------------------------------------
     # Incoming messages
 
@@ -169,8 +176,11 @@ class Protocol:
             value = payload.get("value")
             if not isinstance(value, dict):
                 return []
-            self._merge_config(value)
-            return [ConfigChanged(dict(self.config), _utc(now))]
+            moved = self._merge_config(value)
+            events: List[object] = [ConfigChanged(dict(self.config), _utc(now))]
+            if moved is not None:
+                events.append(moved)
+            return events
 
         if kind == "profiles":
             value = payload.get("value")
@@ -248,7 +258,7 @@ class Protocol:
         self.server_name = fields.get("server")
         self.server_version = fields.get("version")
 
-    def _merge_config(self, value: dict) -> None:
+    def _merge_config(self, value: dict) -> Optional[StreamMoved]:
         previous_sdr = self.config.get("sdr_id")
         previous_profile = self.config.get("profile_id")
         previous_rate = self.config.get("samp_rate")
@@ -308,6 +318,56 @@ class Protocol:
             self.reset_audio_clock()
 
         self._last_config_epoch = self.clock()
+
+        moved = None
+        new_identity = self._config_identity()
+        if self.stream_active:
+            if (
+                self._stream_identity is not None
+                and new_identity is not None
+                and new_identity != self._stream_identity
+            ):
+                old_sdr, old_profile, old_center = self._stream_identity
+                sdr_id, profile_id, center = new_identity
+                if sdr_id != old_sdr:
+                    reason = "sdr"
+                elif profile_id != old_profile:
+                    reason = "profile"
+                else:
+                    reason = "centre"
+                moved = StreamMoved(
+                    reason=reason,
+                    previous_sdr_id=old_sdr,
+                    sdr_id=sdr_id,
+                    previous_profile_id=old_profile,
+                    profile_id=profile_id,
+                    previous_center_frequency=old_center,
+                    center_frequency=center,
+                    timestamp=_utc(self._last_config_epoch),
+                )
+            if new_identity is not None:
+                self._stream_identity = new_identity
+        return moved
+
+    def _config_identity(self) -> Optional[Tuple[str, str, int]]:
+        sdr_id = self.config.get("sdr_id")
+        profile_id = self.config.get("profile_id")
+        center = self.config.get("center_freq")
+        if sdr_id is None or profile_id is None or center is None:
+            return None
+        try:
+            return str(sdr_id), str(profile_id), int(center)
+        except (TypeError, ValueError):
+            return None
+
+    def begin_stream(self) -> None:
+        """Start watching the shared tuning, which only another client changes."""
+        self.stream_active = True
+        self._stream_identity = self._config_identity()
+
+    def end_stream(self) -> None:
+        self.stream_active = False
+        self._stream_identity = None
 
     def reset_audio_clock(self) -> None:
         """Drop the sample clock and decoder state for a new stream."""

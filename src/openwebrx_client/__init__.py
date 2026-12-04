@@ -19,6 +19,7 @@ from .events import (
     Reconnected,
     Reconnecting,
     SMeterReading,
+    StreamMoved,
     WaterfallRow,
 )
 from .protocol import Profile
@@ -41,6 +42,7 @@ __all__ = [
     "Reconnecting",
     "SMeterReading",
     "ServerBusy",
+    "StreamMoved",
     "TuningError",
     "WaterfallRow",
     "float_to_pcm16",
