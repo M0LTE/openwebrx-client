@@ -4,6 +4,7 @@ import csv
 import json
 import struct
 import wave
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -31,7 +32,7 @@ def _block(timestamp, samples=4800, rate=8000, value=100):
         sample_rate=rate,
         channels=1,
         timestamp=timestamp,
-        received_at=timestamp,
+        received_at=timestamp + timedelta(seconds=samples / rate),
     )
 
 
@@ -117,7 +118,7 @@ def test_recorder_writes_iq_as_a_two_channel_wav(tmp_path):
         pcm=pcm,
         sample_rate=48000,
         timestamp=start,
-        received_at=start,
+        received_at=start + timedelta(seconds=2 / 48000),
     )
     recorder = _recorder(tmp_path, modulation="iq", label="fmflat")
     recorder.add_audio(block)
@@ -355,3 +356,33 @@ def test_client_watches_for_a_shared_tuning_change_when_the_dsp_starts():
     assert len(moved) == 1
     assert moved[0].reason == "centre"
     assert sent[-1] == {"type": "dspcontrol", "action": "start"}
+
+
+def test_recorder_reanchors_each_file_and_measures_drift(tmp_path):
+    start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+
+    def at(timestamp, received_at):
+        return replace(
+            _block(timestamp, samples=40000, rate=8000),
+            received_at=received_at,
+        )
+
+    recorder = _recorder(tmp_path, split_seconds=600.0)
+    recorder.add_audio(at(start, start + timedelta(seconds=5)))
+    # The sample clock has fallen 1 ms behind the wall clock by this block's end.
+    recorder.add_audio(at(start + timedelta(seconds=5), start + timedelta(seconds=10.001)))
+    recorder.break_stream()
+    # The next file starts 2.002 s behind; it is re-anchored on its own arrival.
+    recorder.add_audio(at(start + timedelta(seconds=10), start + timedelta(seconds=17.002)))
+    recorder.close()
+
+    with (tmp_path / "index.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert rows[0][-1] == "drift_ppm"
+    assert rows[1][1] == "2026-01-01T00:00:00.000Z"
+    assert rows[1][2] == "251"
+    assert float(rows[1][12]) == pytest.approx(100.0)
+    assert rows[2][0].startswith("20260101T000012Z_")
+    assert rows[2][1] == "2026-01-01T00:00:12.002Z"
+    assert rows[2][2] == "250"
+    assert float(rows[2][11]) == pytest.approx(2.002)

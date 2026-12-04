@@ -16,6 +16,9 @@ from typing import List, Optional, Union
 from .events import AudioBlock, IQBlock, SMeterReading, WaterfallRow
 
 UTC_ACCURACY_MS = 250
+# Shorter files cannot separate clock drift from arrival jitter, so their
+# drift column is zero and the arrival-time accuracy stands alone.
+MIN_DRIFT_SECONDS = 5.0
 WATERFALL_SPAN_HZ = 10000
 # Blocks from one sample clock are exactly contiguous, so any larger step
 # means the protocol re-anchored the clock after a stall.
@@ -58,11 +61,16 @@ class _Recording:
     rate: int
     channels: int
     first_timestamp: datetime
+    offset: timedelta
     samples: int = 0
     last_end: Optional[datetime] = None
     sum_squares: float = 0.0
     peak: int = 0
     gap_before: float = 0.0
+    first_received_at: Optional[datetime] = None
+    last_received_at: Optional[datetime] = None
+    first_sample_clock_end: Optional[datetime] = None
+    last_sample_clock_end: Optional[datetime] = None
     waterfall_path: Optional[Path] = None
     waterfall_file: Optional[object] = None
 
@@ -101,7 +109,7 @@ class Recorder:
             self.index_path,
             "file,first_sample_utc,utc_accuracy_ms,samples,rate,channels,"
             "frequency_hz,modulation,filter_low_hz,filter_high_hz,squelch_db,"
-            "gap_before_s",
+            "gap_before_s,drift_ppm",
         )
         self._write_header_if_needed(self.smeter_path, "utc,raw,db")
 
@@ -138,40 +146,70 @@ class Recorder:
             lines.extend(self._close_current())
 
         if self._current is None:
+            offset = self._wall_offset(block)
+            wall_start = block.timestamp + offset
             gap = 0.0
             if self._last_end is not None:
-                gap = max(0.0, (block.timestamp - self._last_end).total_seconds())
+                gap = max(0.0, (wall_start - self._last_end).total_seconds())
             gap = max(gap, self._gap_before_next)
             self._gap_before_next = 0.0
-            self._current = self._open_recording(block, gap)
+            self._current = self._open_recording(block, gap, offset)
             lines.append("recording {}".format(self._current.path))
 
         current = self._current
+        offset = current.offset
+        wall_start = block.timestamp + offset
         if current.samples > 0 and current.last_end is not None:
-            gap = (block.timestamp - current.last_end).total_seconds()
+            gap = (wall_start - current.last_end).total_seconds()
             if gap > DISCONTINUITY_SECONDS:
                 lines.extend(self._close_current())
-                self._current = self._open_recording(block, gap)
+                offset = self._wall_offset(block)
+                wall_start = block.timestamp + offset
+                gap = 0.0
+                if self._last_end is not None:
+                    gap = max(0.0, (wall_start - self._last_end).total_seconds())
+                self._current = self._open_recording(block, gap, offset)
                 lines.append("recording {}".format(self._current.path))
                 current = self._current
 
         split_samples = int(self.split_seconds * current.rate)
         if current.samples > 0 and current.samples + block.samples > split_samples:
             lines.extend(self._close_current())
-            self._current = self._open_recording(block, 0.0)
+            offset = self._wall_offset(block)
+            self._current = self._open_recording(block, 0.0, offset)
             lines.append("recording {}".format(self._current.path))
             current = self._current
 
         current.wav.writeframes(block.pcm)
         current.samples += block.samples
-        current.last_end = block.timestamp + timedelta(seconds=block.duration)
+        wall_start = block.timestamp + current.offset
+        current.last_end = wall_start + timedelta(seconds=block.duration)
+        current.last_received_at = block.received_at
+        current.last_sample_clock_end = block.timestamp + timedelta(
+            seconds=block.duration
+        )
         rms, peak = _pcm_stats(block.pcm)
         current.sum_squares += (rms * 32768.0) ** 2 * (block.samples * block.channels)
         current.peak = max(current.peak, peak)
         return lines
 
-    def _open_recording(self, block: Union[AudioBlock, IQBlock], gap: float) -> _Recording:
-        moment = block.timestamp.astimezone(timezone.utc)
+    @staticmethod
+    def _wall_offset(block: Union[AudioBlock, IQBlock]) -> timedelta:
+        """The sample clock's error at the block start, from its arrival time."""
+        return (
+            block.received_at
+            - block.timestamp
+            - timedelta(seconds=block.duration)
+        )
+
+    def _open_recording(
+        self,
+        block: Union[AudioBlock, IQBlock],
+        gap: float,
+        offset: timedelta,
+    ) -> _Recording:
+        first_timestamp = block.timestamp + offset
+        moment = first_timestamp.astimezone(timezone.utc)
         frequency = "{:.3f}MHz".format(self.frequency / 1e6)
         base = "{}_{}_{}".format(
             moment.strftime("%Y%m%dT%H%M%SZ"),
@@ -197,8 +235,12 @@ class Recorder:
             wav=handle,
             rate=block.sample_rate,
             channels=block.channels,
-            first_timestamp=block.timestamp,
+            first_timestamp=first_timestamp,
+            offset=offset,
             gap_before=gap,
+            first_received_at=block.received_at,
+            first_sample_clock_end=block.timestamp
+            + timedelta(seconds=block.duration),
         )
 
         if self.waterfall_enabled:
@@ -235,6 +277,8 @@ class Recorder:
         rms_db = 20.0 * math.log10(rms) if rms > 0 else float("-inf")
         peak_db = 20.0 * math.log10(current.peak / 32768.0) if current.peak > 0 else float("-inf")
         duration = current.samples / current.rate
+        drift_seconds, drift_ppm = self._measured_drift(current)
+        accuracy_ms = UTC_ACCURACY_MS + int(round(abs(drift_seconds) * 1000.0))
         self._last_end = current.last_end
 
         with self.index_path.open("a", encoding="ascii", newline="") as handle:
@@ -243,7 +287,7 @@ class Recorder:
                 [
                     current.path.name,
                     _utc_text(current.first_timestamp),
-                    UTC_ACCURACY_MS,
+                    accuracy_ms,
                     current.samples,
                     current.rate,
                     current.channels,
@@ -253,6 +297,7 @@ class Recorder:
                     self.high_cut,
                     self.squelch,
                     "{:.3f}".format(current.gap_before),
+                    "{:.1f}".format(drift_ppm),
                 ]
             )
 
@@ -265,6 +310,34 @@ class Recorder:
                 peak_db,
             )
         ]
+
+    @staticmethod
+    def _measured_drift(current: _Recording):
+        """Clock drift over one file, and its start-time accuracy.
+
+        The protocol anchors its sample clock when the stream starts, so a
+        separate file can begin minutes or hours later with the clock already
+        behind or ahead of UTC.  Each file is re-anchored from its first
+        block's arrival time, and the remaining within-file drift is measured
+        from how the arrival delay changes between the first and last block.
+        """
+        duration = current.samples / current.rate
+        if (
+            duration < MIN_DRIFT_SECONDS
+            or current.first_received_at is None
+            or current.first_sample_clock_end is None
+            or current.last_received_at is None
+            or current.last_sample_clock_end is None
+        ):
+            return 0.0, 0.0
+        error_start = (
+            current.first_received_at - current.first_sample_clock_end
+        ).total_seconds()
+        error_end = (
+            current.last_received_at - current.last_sample_clock_end
+        ).total_seconds()
+        drift = error_end - error_start
+        return drift, drift / duration * 1e6
 
     def add_smeter(self, reading: SMeterReading) -> None:
         if self._closed:

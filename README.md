@@ -66,9 +66,11 @@ The recorder writes:
 - `YYYYMMDDTHHMMSSZ_50.660MHz_nfm.wav`: signed 16-bit PCM at the received sample rate, split at the requested length. A new file is started after every reconnection, and after any gap longer than a second; audio is never joined across a gap.
 - `YYYYMMDDTHHMMSSZ_50.660MHz_iq.wav`: with `--mod iq`, two-channel signed 16-bit PCM at 48 kHz, I and Q, in place of the audio file.
 - `YYYYMMDDTHHMMSSZ_50.660MHz_iq_fmflat.wav`: with `--demod fm-flat`, mono signed 16-bit flat FM audio at 48 kHz. Full scale is 24000 Hz of deviation, so a steady 1000 Hz deviation is about 1365 counts.
-- `index.csv`: one line per WAV file with the UTC time of the first sample, the estimated accuracy of that time, the exact sample count, rate, channels and the settings. `gap_before_s` is the silence before the file started. IQ and flat FM files use the same columns; their modulation column is `iq`.
+- `index.csv`: one line per WAV file with the UTC time of the first sample, the estimated worst-case accuracy of that time over the file, the measured sample-clock drift, the exact sample count, rate, channels and the settings. `gap_before_s` is the silence before the file started. IQ and flat FM files use the same columns; their modulation column is `iq`.
 - `smeter.csv`: one S-meter reading per second, with the server's raw linear value and the same value in dB.
 - `*.waterfall.csv`: with `--waterfall`, rows around the tuned frequency. The first line describes the crop, then each row has the UTC time, frequency span, bin width and the dB values.
+
+Each WAV file is re-anchored to the wall clock from the arrival time of its first block, so the receiver's sample-clock drift does not accumulate from one file to the next. `utc_accuracy_ms` is the 250 ms arrival-time uncertainty plus the drift measured within that file, and `drift_ppm` is the measured drift. A file shorter than five seconds is too short to separate drift from arrival jitter, so its `drift_ppm` is 0 and its accuracy stays at 250 ms.
 
 `--duration` stops after that many seconds of audio, not counting connection setup. `--list` opens one short websocket connection so it can show the profile ids that `--profile` accepts.
 
