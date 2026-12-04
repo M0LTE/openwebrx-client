@@ -72,6 +72,8 @@ The recorder writes:
 
 `--duration` stops after that many seconds of audio, not counting connection setup. `--list` opens one short websocket connection so it can show the profile ids that `--profile` accepts.
 
+If another listener changes the profile or the receiver centre frequency while a recording is running, the recorder closes the current file, writes its index line, prints one line naming the old and new tuning and stops. It does not retune. The other listener chose the new tuning on a shared receiver, and moving the receiver back would take it from them; the frequency you asked for may not be in the profile they selected.
+
 ## Library
 
 ```python
@@ -87,7 +89,7 @@ with Client("https://sdr.example.org/") as client:
             print(event.timestamp, event.samples, event.sample_rate)
 ```
 
-`events()` also yields `WaterfallRow`, `SMeterReading`, `Notice`, `Reconnecting` and `Reconnected`. Audio blocks carry `pcm` (signed 16-bit little-endian), `sample_rate`, `channels`, a UTC `timestamp` for the first sample and the `received_at` arrival time. Waterfall rows carry the dB levels and enough information to map every bin to a frequency.
+`events()` also yields `WaterfallRow`, `SMeterReading`, `Notice`, `StreamMoved`, `Reconnecting` and `Reconnected`. Audio blocks carry `pcm` (signed 16-bit little-endian), `sample_rate`, `channels`, a UTC `timestamp` for the first sample and the `received_at` arrival time. Waterfall rows carry the dB levels and enough information to map every bin to a frequency. `StreamMoved` reports a profile or centre-frequency change made by another listener while the stream is running.
 
 With `iq` selected, the complex blocks arrive as `IQBlock` instead. They carry the raw interleaved I/Q `pcm`, `sample_rate`, `timestamp` and `received_at`, and `values` gives the samples as complex numbers with 1.0 equal to the server's full scale. The server's AGC normalises the amplitude, so use the phase, not the level:
 

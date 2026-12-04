@@ -7,7 +7,7 @@ import sys
 from array import array
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -128,6 +128,25 @@ class ConfigChanged:
 @dataclass(frozen=True)
 class ProfilesChanged:
     profiles: tuple
+    timestamp: datetime
+
+
+@dataclass(frozen=True)
+class StreamMoved:
+    """Another listener changed the receiver's shared profile or centre.
+
+    The event is only emitted while a stream is active.  ``reason`` is
+    ``profile``, ``sdr`` or ``centre``.  A profile change also changes the
+    centre frequency; a centre change leaves the profile id alone.
+    """
+
+    reason: str
+    previous_sdr_id: Optional[str]
+    sdr_id: Optional[str]
+    previous_profile_id: Optional[str]
+    profile_id: Optional[str]
+    previous_center_frequency: Optional[int]
+    center_frequency: Optional[int]
     timestamp: datetime
 
 

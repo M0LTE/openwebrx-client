@@ -20,6 +20,7 @@ from .events import (
     Reconnected,
     Reconnecting,
     SMeterReading,
+    StreamMoved,
     WaterfallRow,
 )
 from .recording import DISCONTINUITY_SECONDS, Recorder
@@ -114,6 +115,27 @@ def _mhz(hz) -> str:
     if hz is None:
         return "unknown"
     return "{:.6f} MHz".format(hz / 1e6)
+
+
+def _stream_move_text(event: StreamMoved) -> str:
+    """One plain line for a receiver moved by another listener.
+
+    The recorder stops rather than retuning.  The other listener chose the
+    new tuning on a shared receiver, and moving it back would take the
+    receiver from them; the wanted frequency may not even be in the profile
+    they selected.
+    """
+    before = _mhz(event.previous_center_frequency)
+    after = _mhz(event.center_frequency)
+    if event.reason == "profile":
+        what = "profile"
+    elif event.reason == "sdr":
+        what = "device"
+    else:
+        what = "centre frequency"
+    return "stopped: another listener changed the {} from {} to {}; recording stopped".format(
+        what, before, after
+    )
 
 
 def _rate(hz) -> str:
@@ -327,6 +349,11 @@ def main(argv=None) -> int:
                     recorder.add_waterfall(event)
                 elif isinstance(event, SMeterReading):
                     recorder.add_smeter(event)
+                elif isinstance(event, StreamMoved):
+                    for line in recorder.break_stream():
+                        print(line)
+                    print(_stream_move_text(event))
+                    break
                 elif isinstance(event, Reconnecting):
                     if flat_stream is not None:
                         flat_stream.reset()

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import argparse
 import csv
+import json
 import struct
 import wave
 from datetime import datetime, timedelta, timezone
@@ -8,8 +9,16 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from openwebrx_client.cli import parse_filter, parse_frequency, parse_squelch
-from openwebrx_client.client import status_url, websocket_url
-from openwebrx_client.events import AudioBlock, IQBlock, SMeterReading, WaterfallRow
+from openwebrx_client.client import Client, status_url, websocket_url
+from openwebrx_client import cli as cli_module
+from openwebrx_client.events import (
+    AudioBlock,
+    IQBlock,
+    SMeterReading,
+    StreamMoved,
+    WaterfallRow,
+)
+from openwebrx_client.protocol import Profile
 from openwebrx_client.recording import Recorder
 
 UTC = timezone.utc
@@ -229,3 +238,120 @@ def test_recorder_smeter_one_row_per_second(tmp_path):
     assert len(rows) == 3
     assert rows[0] == ["utc", "raw", "db"]
     assert len(rows[1]) == 3
+
+
+def test_recorder_stops_when_another_listener_moves_the_receiver(tmp_path, capsys, monkeypatch):
+    start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    profile = Profile(
+        "s|p",
+        "test profile",
+        "s",
+        "p",
+        center_frequency=51000000,
+        sample_rate=2000000,
+    )
+
+    class FakeClient:
+        def __init__(self, url, output_rate=12000):
+            self.url = url
+            self.profiles = [profile]
+            self.profile = profile
+            self.modulation = "nfm"
+            self.filter = (-4000, 4000)
+            self.squelch = -150
+            self.hd_audio_rate = 48000
+            self.config = {
+                "sdr_id": "s",
+                "profile_id": "p",
+                "center_freq": 51000000,
+                "samp_rate": 2000000,
+                "audio_compression": "none",
+            }
+            self.closed = False
+
+        def connect(self):
+            return self
+
+        def profile_for_frequency(self, frequency):
+            return self.profile
+
+        def select_profile(self, selected):
+            return self.profile
+
+        def set_modulation(self, modulation):
+            self.modulation = modulation
+
+        def set_filter(self, low_cut, high_cut):
+            self.filter = (low_cut, high_cut)
+
+        def set_squelch(self, level):
+            self.squelch = -150
+
+        def set_frequency(self, frequency):
+            self.frequency = frequency
+
+        def events(self):
+            yield _block(start, samples=12000, rate=12000)
+            yield StreamMoved(
+                reason="centre",
+                previous_sdr_id="s",
+                sdr_id="s",
+                previous_profile_id="p",
+                profile_id="p",
+                previous_center_frequency=51000000,
+                center_frequency=145000000,
+                timestamp=start + timedelta(seconds=1),
+            )
+            yield _block(start + timedelta(seconds=1), samples=12000, rate=12000)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(cli_module, "Client", FakeClient)
+    code = cli_module.main(
+        ["https://sdr.example.org/", "--freq", "50.660M", "--out", str(tmp_path)]
+    )
+    assert code == 0
+    output = capsys.readouterr().out.splitlines()
+    stopped = [line for line in output if line.startswith("stopped:")]
+    assert stopped == [
+        "stopped: another listener changed the centre frequency from "
+        "51.000000 MHz to 145.000000 MHz; recording stopped"
+    ]
+
+    wavs = sorted(tmp_path.glob("*.wav"))
+    assert len(wavs) == 1
+    with wave.open(str(wavs[0]), "rb") as handle:
+        assert handle.getnframes() == 12000
+    with (tmp_path / "index.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert len(rows) == 2
+    assert rows[1][3] == "12000"
+
+
+def test_client_watches_for_a_shared_tuning_change_when_the_dsp_starts():
+    client = Client("https://sdr.example.org/")
+    sent = []
+    client._ws = object()
+    client._send_json = sent.append
+    client.protocol.handle_text(
+        json.dumps(
+            {
+                "type": "config",
+                "value": {
+                    "sdr_id": "s",
+                    "profile_id": "p",
+                    "center_freq": 100000000,
+                    "samp_rate": 2000000,
+                },
+            }
+        )
+    )
+    client._ensure_dsp_started()
+    events = client._dispatch(
+        json.dumps({"type": "config", "value": {"center_freq": 145000000}})
+    )
+    moved = [event for event in events if isinstance(event, StreamMoved)]
+    assert len(moved) == 1
+    assert moved[0].reason == "centre"
+    assert sent[-1] == {"type": "dspcontrol", "action": "start"}
