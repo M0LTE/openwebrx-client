@@ -186,6 +186,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--filter", type=parse_filter, help="filter edges in Hz, for example -4000:4000")
     parser.add_argument("--squelch", type=parse_squelch, default="off", help="squelch in dB, or off")
+    parser.add_argument(
+        "--require-uncompressed-iq",
+        action="store_true",
+        help="stop unless the receiver sends IQ with audio_compression none",
+    )
     parser.add_argument("--out", help="directory for recordings")
     parser.add_argument("--profile", help="profile id or name; chosen from the frequency when omitted")
     parser.add_argument("--split", type=float, default=600.0, help="file length in seconds, default 600")
@@ -228,6 +233,9 @@ def main(argv=None) -> int:
         args.mod = "iq"
     elif args.mod is None:
         args.mod = "nfm"
+
+    if args.require_uncompressed_iq and args.mod != "iq":
+        parser.error("--require-uncompressed-iq requires --mod iq or --demod fm-flat")
 
     client = Client(args.url, output_rate=args.rate)
     try:
@@ -295,6 +303,24 @@ def main(argv=None) -> int:
                 "off" if client.squelch == -150 else "{} dB".format(client.squelch),
             )
         )
+
+        if args.mod == "iq":
+            compression = client.audio_compression
+            if compression == "none":
+                print("iq uncompressed")
+            elif compression == "adpcm":
+                print(
+                    "iq compression adpcm: quantisation noise is added to I, Q "
+                    "and the phase"
+                )
+            else:
+                print("iq compression {}".format(compression))
+            if args.require_uncompressed_iq and compression != "none":
+                print(
+                    "stopped: receiver audio compression is {}; uncompressed IQ "
+                    "was required".format(compression)
+                )
+                return 3
 
         demod = None
         flat_stream = None

@@ -259,6 +259,7 @@ def test_recorder_stops_when_another_listener_moves_the_receiver(tmp_path, capsy
             self.profiles = [profile]
             self.profile = profile
             self.modulation = "nfm"
+            self.audio_compression = "none"
             self.filter = (-4000, 4000)
             self.squelch = -150
             self.hd_audio_rate = 48000

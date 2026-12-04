@@ -240,6 +240,11 @@ class Client:
         return self.protocol.modulation
 
     @property
+    def audio_compression(self) -> str:
+        """The coding the receiver is sending: ``adpcm`` or ``none``."""
+        return self.protocol.audio_compression
+
+    @property
     def filter(self):
         return self.protocol.low_cut, self.protocol.high_cut
 
