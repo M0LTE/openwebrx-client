@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import os
 import struct
 import wave
 from dataclasses import replace
@@ -386,3 +387,102 @@ def test_recorder_reanchors_each_file_and_measures_drift(tmp_path):
     assert rows[2][1] == "2026-01-01T00:00:12.002Z"
     assert rows[2][2] == "250"
     assert float(rows[2][11]) == pytest.approx(2.002)
+
+
+def test_recorder_keeps_the_wav_header_current_and_removes_its_sidecar(tmp_path):
+    start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    recorder = _recorder(tmp_path, split_seconds=600.0)
+    for index in range(3):
+        recorder.add_audio(
+            _block(start + timedelta(seconds=index), samples=12000, rate=12000)
+        )
+    wavs = sorted(tmp_path.glob("*.wav"))
+    assert len(wavs) == 1
+    assert len(list(tmp_path.glob("*.wav.json"))) == 1
+    with wave.open(str(wavs[0]), "rb") as handle:
+        assert handle.getnframes() == 36000
+
+    recorder.close()
+    assert not list(tmp_path.glob("*.wav.json"))
+    with wave.open(str(wavs[0]), "rb") as handle:
+        assert handle.getnframes() == 36000
+
+
+def test_recorder_indexes_a_crashed_wav_on_the_next_start(tmp_path):
+    data = struct.pack("<8000h", *([100] * 8000))
+    wav_path = tmp_path / "20260101T000000Z_50.660MHz_nfm.wav"
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36, b"WAVE", b"fmt ", 16, 1, 1, 8000, 16000, 2, 16, b"data", 0,
+    )
+    with wav_path.open("wb") as handle:
+        handle.write(header)
+        handle.write(data)
+    sidecar = wav_path.with_name(wav_path.name + ".json")
+    sidecar.write_text(
+        json.dumps(
+            {
+                "first_sample_utc": "2026-01-01T00:00:00.000Z",
+                "frequency_hz": 50660000,
+                "modulation": "nfm",
+                "filter_low_hz": -4000,
+                "filter_high_hz": 4000,
+                "squelch_db": -150,
+                "gap_before_s": 0.0,
+                "rate": 8000,
+                "channels": 1,
+            }
+        ),
+        encoding="ascii",
+    )
+
+    recorder = _recorder(tmp_path)
+    recorder.close()
+
+    with wave.open(str(wav_path), "rb") as handle:
+        assert handle.getnframes() == 8000
+        assert handle.readframes(8000) == data
+    with (tmp_path / "index.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert len(rows) == 2
+    assert rows[1][0] == wav_path.name
+    assert rows[1][1] == "2026-01-01T00:00:00.000Z"
+    assert rows[1][2] == "250"
+    assert rows[1][3] == "8000"
+    assert rows[1][7] == "nfm"
+    assert rows[1][12] == "0.0"
+    assert not sidecar.exists()
+
+
+def test_recorder_leaves_a_live_recorders_sidecar_alone(tmp_path):
+    data = struct.pack("<8000h", *([100] * 8000))
+    wav_path = tmp_path / "20260101T000000Z_50.660MHz_nfm.wav"
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36, b"WAVE", b"fmt ", 16, 1, 1, 8000, 16000, 2, 16, b"data", 0,
+    )
+    with wav_path.open("wb") as handle:
+        handle.write(header)
+        handle.write(data)
+    sidecar = wav_path.with_name(wav_path.name + ".json")
+    sidecar.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "first_sample_utc": "2026-01-01T00:00:00.000Z",
+                "rate": 8000,
+                "channels": 1,
+            }
+        ),
+        encoding="ascii",
+    )
+
+    recorder = _recorder(tmp_path)
+    recorder.close()
+
+    with (tmp_path / "index.csv").open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert len(rows) == 1
+    assert sidecar.exists()
+    with wave.open(str(wav_path), "rb") as handle:
+        assert handle.getnframes() == 0

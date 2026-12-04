@@ -72,6 +72,8 @@ The recorder writes:
 
 Each WAV file is re-anchored to the wall clock from the arrival time of its first block, so the receiver's sample-clock drift does not accumulate from one file to the next. `utc_accuracy_ms` is the 250 ms arrival-time uncertainty plus the drift measured within that file, and `drift_ppm` is the measured drift. A file shorter than five seconds is too short to separate drift from arrival jitter, so its `drift_ppm` is 0 and its accuracy stays at 250 ms.
 
+The WAV header is updated about once a second while a file is open, so a killed process leaves a readable file with at most the last second of samples missing from its declared length. A `.wav.json` sidecar beside the file carries the index metadata until the index line is written. On the next start in the same output directory the recorder repairs each unindexed WAV from its actual length, adds the missing index line and removes the sidecar. Files written by an older version have no sidecar and are not recovered.
+
 `--duration` stops after that many seconds of audio, not counting connection setup. `--list` opens one short websocket connection so it can show the profile ids that `--profile` accepts.
 
 If another listener changes the profile or the receiver centre frequency while a recording is running, the recorder closes the current file, writes its index line, prints one line naming the old and new tuning and stops. It does not retune. The other listener chose the new tuning on a shared receiver, and moving the receiver back would take it from them; the frequency you asked for may not be in the profile they selected.
